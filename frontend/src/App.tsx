@@ -1,0 +1,2179 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AnimatePresence, MotionConfig, motion, useReducedMotion } from 'motion/react';
+import {
+  ArrowUpRight,
+  Bell,
+  Brain,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  Clock,
+  Copy,
+  LayoutGrid,
+  Loader2,
+  MessageSquarePlus,
+  Minus,
+  PanelRight,
+  PanelTop,
+  Plus,
+  RefreshCw,
+  Search,
+  Settings2,
+  ShieldAlert,
+  Smartphone,
+  Square,
+  Trash2,
+  Volume2,
+  VolumeX,
+  Wrench,
+  X,
+  XCircle,
+} from 'lucide-react';
+
+import {
+  api,
+  type AgentRunResponse,
+  type ConversationMessage,
+  type ConversationSummary,
+  type HealthResponse,
+  type LlmHealthResponse,
+  type MemoryItem,
+  type ModelConfigStatus,
+  type ReminderItem,
+  type StepResult,
+  type TaskItem,
+} from './api';
+import Aurora from './components/reactbits/Aurora/Aurora';
+import BlurText from './components/reactbits/BlurText/BlurText';
+import { MicToggle } from './components/MicToggle';
+import SpecularButton from './components/reactbits/SpecularButton';
+
+interface UiMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  intent?: string;
+  modelUsed?: string;
+  steps?: StepResult[];
+  savedMemory?: MemoryItem | null;
+  error?: boolean;
+}
+
+type RightTab = 'reminders' | 'memories' | 'tasks';
+type ViewMode = 'console' | 'hud' | 'mini';
+type ProviderChoice = 'local' | 'groq' | 'gemini';
+
+interface SpeechRecognitionLike {
+  lang: string;
+  interimResults: boolean;
+  continuous: boolean;
+  onresult: ((event: SpeechRecognitionResultEventLike) => void) | null;
+  onerror: ((event: { error: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+interface SpeechRecognitionResultEventLike {
+  results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }>;
+}
+
+const QUICK_COMMANDS = [
+  'What time is it and how is my battery?',
+  'Open YouTube',
+  'Play blinding lights on Spotify',
+  'Open Notepad and write a short summary of Kakarot',
+];
+
+const FALLBACK_CATALOG: Record<string, string[]> = {
+  local: ['qwen2.5-1.5b-q4_k_m.gguf'],
+  groq: ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'allam-2-7b'],
+  gemini: ['gemini-3.1-flash-lite', 'gemini-3.5-flash', 'gemini-2.5-flash', 'gemini-2.5-pro'],
+};
+
+const AMICRO_EASE: [number, number, number, number] = [0.16, 1, 0.3, 1];
+const AMICRO_EXIT: [number, number, number, number] = [0.25, 0.46, 0.45, 0.94];
+
+function formatTimeShort(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString([], {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function getInitialViewMode(): ViewMode {
+  if (typeof window === 'undefined') return 'console';
+  const mode = new URLSearchParams(window.location.search).get('mode');
+  if (mode === 'hud') return 'hud';
+  if (mode === 'mini') return 'mini';
+  return 'console';
+}
+
+function isTransparentQuery(): boolean {
+  if (typeof window === 'undefined') return false;
+  return new URLSearchParams(window.location.search).get('transparent') === '1';
+}
+
+interface PyWebViewBridge {
+  set_mode?: (mode: string, expandedHeight?: boolean, contentHeight?: number) => void;
+  set_hud_height?: (height: number) => void;
+  hide_to_tray?: () => void;
+  minimize_window?: () => void;
+  toggle_native_voice?: () => Promise<{ recording?: boolean; error?: string }>;
+}
+
+function getBridge(): PyWebViewBridge | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as { pywebview?: { api?: PyWebViewBridge } };
+  return w.pywebview?.api ?? null;
+}
+
+function StepBadge({ step, light = false }: { step: StepResult; light?: boolean }) {
+  const [expanded, setExpanded] = useState(false);
+
+  const icon =
+    step.status === 'success' ? (
+      <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+    ) : step.status === 'blocked' ? (
+      <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
+    ) : (
+      <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-500" />
+    );
+
+  const containerClass = light
+    ? 'border-neutral-200 bg-neutral-50 text-neutral-900'
+    : 'border-white/[0.08] bg-[#121212] text-neutral-200';
+
+  const pillClass = light
+    ? 'bg-neutral-200/80 text-neutral-700'
+    : 'bg-white/[0.07] text-neutral-300';
+
+  return (
+    <div className={`rounded-xl border px-3 py-2 text-xs ${containerClass}`}>
+      <button
+        type="button"
+        onClick={() => setExpanded(v => !v)}
+        className="flex w-full items-start justify-between gap-2 text-left"
+      >
+        <div className="flex min-w-0 flex-1 items-start gap-2">
+          {icon}
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-1.5 font-mono">
+              <span className="font-semibold">{step.tool}</span>
+              {Object.entries(step.arguments).map(([k, v]) => (
+                <span
+                  key={k}
+                  className={`max-w-full break-all rounded px-1.5 py-0.5 text-[11px] ${pillClass}`}
+                >
+                  {k}: {typeof v === 'string' ? v : JSON.stringify(v)}
+                </span>
+              ))}
+            </div>
+          </div>
+        </div>
+        <span className="shrink-0 text-[10px] font-medium uppercase tracking-wider text-neutral-500">
+          {expanded ? 'hide' : step.status}
+        </span>
+      </button>
+      {expanded && (
+        <pre
+          className={`mt-2 overflow-x-auto rounded-lg p-2 font-mono text-[11px] ${
+            light ? 'bg-neutral-900 text-neutral-100' : 'bg-black/60 text-neutral-300'
+          }`}
+        >
+          {JSON.stringify(step.output, null, 2)}
+        </pre>
+      )}
+    </div>
+  );
+}
+
+interface SpecularSendButtonProps {
+  running: boolean;
+  canSend: boolean;
+  onStop: () => void;
+  compact?: boolean;
+}
+
+function SpecularSendButton({ running, canSend, onStop, compact = false }: SpecularSendButtonProps) {
+  const prefersReducedMotion = Boolean(useReducedMotion());
+
+  return (
+    <SpecularButton
+      type={running ? 'button' : 'submit'}
+      onClick={running ? onStop : undefined}
+      disabled={!running && !canSend}
+      size={compact ? 'xs' : 'sm'}
+      radius={999}
+      tint={running ? '#4ade80' : '#ffffff'}
+      tintOpacity={running ? 0.14 : 0.06}
+      textColor="#f5f5f5"
+      lineColor="#4ade80"
+      baseColor={running ? '#22c55e' : '#3f3f46'}
+      intensity={1.05}
+      idleIntensity={0.4}
+      shineSize={12}
+      shineFade={36}
+      thickness={1.25}
+      glow={1}
+      followMouse={!prefersReducedMotion}
+      autoAnimate={running && !prefersReducedMotion}
+      proximity={220}
+      title={running ? 'Stop running task' : 'Run command'}
+      className={compact ? '!h-8 shrink-0 !px-3.5 text-xs' : '!h-10 shrink-0 !px-4 text-xs'}
+    >
+      <AnimatePresence mode="wait" initial={false}>
+        {running ? (
+          <motion.span
+            key="streaming"
+            initial={{ opacity: 0, scale: 0.72 }}
+            animate={{ opacity: 1, scale: 1 }}
+            exit={{ opacity: 0, scale: 0.72 }}
+            transition={{ duration: 0.14, ease: AMICRO_EASE }}
+            className="inline-flex items-center gap-1.5"
+          >
+            <Loader2
+              className={`h-3.5 w-3.5 text-[#4ade80] ${prefersReducedMotion ? '' : 'animate-spin'}`}
+            />
+            <span>Stop</span>
+          </motion.span>
+        ) : (
+          <motion.span
+            key="send"
+            initial={{ opacity: 0, scale: 0.72 }}
+            animate={{ opacity: 1, scale: 1 }}
+            exit={{ opacity: 0, scale: 0.72 }}
+            transition={{ duration: 0.14, ease: AMICRO_EASE }}
+            className="inline-flex items-center gap-1.5"
+          >
+            <ArrowUpRight className="h-3.5 w-3.5 text-[#4ade80]" />
+            <span>Run</span>
+          </motion.span>
+        )}
+      </AnimatePresence>
+    </SpecularButton>
+  );
+}
+
+interface ModelPickerProps {
+  models: string[];
+  value: string;
+  disabled?: boolean;
+  openUpward?: boolean;
+  fullWidth?: boolean;
+  maxMenuHeight?: number;
+  onSelect: (modelId: string) => void;
+}
+
+function modelTag(modelId: string): string | null {
+  const low = modelId.toLowerCase();
+  if (low.includes('flash-lite')) return 'Fast';
+  if (low.includes('pro') || low.includes('120b')) return 'High';
+  if (low.includes('qwen3.8-27b') || low.includes('flash')) return 'Balanced';
+  return null;
+}
+
+function ModelPicker({
+  models,
+  value,
+  disabled = false,
+  openUpward = false,
+  fullWidth = false,
+  maxMenuHeight = 220,
+  onSelect,
+}: ModelPickerProps) {
+  const [open, setOpen] = useState(false);
+  const [filter, setFilter] = useState('');
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const onDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+
+  const filtered = filter.trim()
+    ? models.filter(m => m.toLowerCase().includes(filter.trim().toLowerCase()))
+    : models;
+
+  return (
+    <div ref={wrapRef} className={`relative ${fullWidth ? 'w-full' : 'shrink-0'}`}>
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => {
+          setOpen(v => !v);
+          setFilter('');
+        }}
+        title={value || 'Select active model'}
+        className={`btn-interactive flex items-center justify-between gap-2 border border-white/[0.09] bg-[#141417] text-neutral-100 hover:border-white/[0.2] hover:bg-[#1a1a1f] disabled:opacity-50 ${
+          fullWidth
+            ? 'w-full rounded-xl px-3 py-2 text-xs'
+            : 'max-w-[148px] rounded-full px-2.5 py-1 text-[11px]'
+        }`}
+      >
+        <span className="flex min-w-0 items-center gap-1.5">
+          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#4ade80]" />
+          <span className="truncate font-medium">{value || models[0]}</span>
+        </span>
+        <ChevronDown
+          className={`h-3.5 w-3.5 shrink-0 text-neutral-400 transition-transform duration-150 ${
+            open ? 'rotate-180 text-white' : ''
+          }`}
+        />
+      </button>
+
+      <AnimatePresence>
+        {open && (
+          <motion.div
+            initial={{ opacity: 0, y: openUpward ? 6 : -6, scale: 0.97 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: openUpward ? 6 : -6, scale: 0.97 }}
+            transition={{ duration: 0.14, ease: AMICRO_EASE }}
+            className={`absolute left-0 z-50 rounded-2xl border border-white/[0.12] bg-[#141418]/95 p-1.5 shadow-[0_18px_48px_-10px_rgba(0,0,0,0.85)] backdrop-blur-xl ${
+              openUpward ? 'bottom-full mb-2 w-full min-w-[232px]' : 'top-full mt-1.5 w-64'
+            }`}
+          >
+            {models.length > 7 && (
+              <div className="mb-1 px-1">
+                <input
+                  type="text"
+                  value={filter}
+                  onChange={e => setFilter(e.target.value)}
+                  placeholder="Filter models..."
+                  autoFocus
+                  className="w-full rounded-lg border border-white/[0.08] bg-[#0c0c0e] px-2.5 py-1 text-[11px] text-white placeholder-neutral-500 focus:border-white/25 focus:outline-none"
+                />
+              </div>
+            )}
+            <div
+              style={{ maxHeight: `${maxMenuHeight}px` }}
+              className="space-y-0.5 overflow-y-auto pr-0.5"
+            >
+              {filtered.length === 0 ? (
+                <p className="px-2.5 py-2 text-[11px] text-neutral-500">No matching models</p>
+              ) : (
+                filtered.map(mid => {
+                  const selected = mid === value;
+                  const tag = modelTag(mid);
+                  return (
+                    <button
+                      key={mid}
+                      type="button"
+                      onClick={() => {
+                        onSelect(mid);
+                        setOpen(false);
+                      }}
+                      className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs transition-colors ${
+                        selected
+                          ? 'bg-white/[0.1] text-white'
+                          : 'text-neutral-300 hover:bg-white/[0.06] hover:text-white'
+                      }`}
+                    >
+                      <span className="min-w-0 flex-1 truncate font-medium">{mid}</span>
+                      <span className="flex shrink-0 items-center gap-1.5">
+                        {tag && (
+                          <span className="rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-neutral-400">
+                            {tag}
+                          </span>
+                        )}
+                        {selected && <Check className="h-3.5 w-3.5 text-[#4ade80]" />}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
+
+export function App() {
+  const [viewMode, setViewMode] = useState<ViewMode>(getInitialViewMode);
+  const [morphClass, setMorphClass] = useState<string>('');
+  const [transparentMode] = useState<boolean>(isTransparentQuery);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const morphTimerRef = useRef<number | null>(null);
+
+  const switchViewMode = useCallback(
+    (target: ViewMode) => {
+      if (morphTimerRef.current !== null) {
+        window.clearTimeout(morphTimerRef.current);
+        morphTimerRef.current = null;
+      }
+      if (target === viewMode) return;
+
+      if (target === 'mini') {
+        setMorphClass('pp-morph-contract-pill');
+        morphTimerRef.current = window.setTimeout(() => {
+          setMorphClass('');
+          setViewMode('mini');
+        }, 70);
+        return;
+      }
+
+      setViewMode(target);
+      setMorphClass(target === 'console' ? 'pp-morph-expand-console' : 'pp-morph-expand-hud');
+    },
+    [viewMode],
+  );
+
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [llmHealth, setLlmHealth] = useState<LlmHealthResponse | null>(null);
+  const [checkingPhone, setCheckingPhone] = useState(false);
+
+  const [editingPhoneUrl, setEditingPhoneUrl] = useState(false);
+  const [phoneUrlDraft, setPhoneUrlDraft] = useState('');
+  const [modelConfig, setModelConfig] = useState<ModelConfigStatus | null>(null);
+  const [catalog, setCatalog] = useState<Record<string, string[]>>(FALLBACK_CATALOG);
+  const [providerDraft, setProviderDraft] = useState<ProviderChoice>('local');
+  const [selectedModel, setSelectedModel] = useState('');
+  const [smartKeyDraft, setSmartKeyDraft] = useState('');
+  const [switchingProvider, setSwitchingProvider] = useState(false);
+
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [activeConvId, setActiveConvId] = useState<number | null>(null);
+  const [messages, setMessages] = useState<UiMessage[]>([]);
+  const [input, setInput] = useState('');
+  const [running, setRunning] = useState(false);
+  const [liveStage, setLiveStage] = useState<{ agent: string; message: string } | null>(null);
+  const [liveSteps, setLiveSteps] = useState<StepResult[]>([]);
+
+  const [rightTab, setRightTab] = useState<RightTab>('reminders');
+  const [reminders, setReminders] = useState<ReminderItem[]>([]);
+  const [memories, setMemories] = useState<MemoryItem[]>([]);
+  const [tasks, setTasks] = useState<TaskItem[]>([]);
+
+  const [voiceOutput, setVoiceOutput] = useState(false);
+  const [speakingId, setSpeakingId] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [listening, setListening] = useState(false);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const hudInputRef = useRef<HTMLInputElement>(null);
+  const hudRootRef = useRef<HTMLDivElement>(null);
+
+  const [remTitle, setRemTitle] = useState('');
+  const [remWhen, setRemWhen] = useState('in 15 minutes');
+  const [memKey, setMemKey] = useState('');
+  const [memValue, setMemValue] = useState('');
+  const [memCategory, setMemCategory] = useState('preference');
+  const [panelError, setPanelError] = useState<string | null>(null);
+
+  const feedBottomRef = useRef<HTMLDivElement>(null);
+
+  const stopSpeaking = useCallback(() => {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    setSpeakingId(null);
+  }, []);
+
+  const speakText = useCallback(
+    (text: string, msgId = '__tts__') => {
+      if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+      if (speakingId === msgId) {
+        stopSpeaking();
+        return;
+      }
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.rate = 1.05;
+      utterance.onend = () => {
+        setSpeakingId(prev => (prev === msgId ? null : prev));
+      };
+      utterance.onerror = () => {
+        setSpeakingId(prev => (prev === msgId ? null : prev));
+      };
+      setSpeakingId(msgId);
+      window.speechSynthesis.speak(utterance);
+    },
+    [speakingId, stopSpeaking],
+  );
+
+  const copyText = useCallback((text: string, id: string) => {
+    const finish = () => {
+      setCopiedId(id);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedId(null), 1500);
+    };
+
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(text).then(finish).catch(() => {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+        finish();
+      });
+      return;
+    }
+
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    document.body.removeChild(ta);
+    finish();
+  }, []);
+
+  const refreshSidebarData = useCallback(async () => {
+    try {
+      const [convRes, remRes, memRes, taskRes] = await Promise.all([
+        api.listConversations(),
+        api.listReminders(),
+        api.listMemories(),
+        api.listTasks(),
+      ]);
+      setConversations(convRes.conversations);
+      setReminders(remRes.reminders);
+      setMemories(memRes.memories);
+      setTasks(taskRes.tasks);
+    } catch {
+      // ignore offline
+    }
+  }, []);
+
+  const checkConnectivity = useCallback(async () => {
+    setCheckingPhone(true);
+    try {
+      const [h, lh, mc, avail] = await Promise.all([
+        api.getHealth(),
+        api.getLlmHealth(),
+        api.getModelConfig(),
+        api.getAvailableModels(),
+      ]);
+      setHealth(h);
+      setLlmHealth(lh);
+      setModelConfig(mc);
+      setCatalog(avail);
+      setPhoneUrlDraft(h.llm_url);
+      const p: ProviderChoice =
+        mc.provider === 'groq' || mc.provider === 'gemini' ? mc.provider : 'local';
+      setProviderDraft(p);
+      setSelectedModel(
+        p === 'local'
+          ? avail.local?.[0] ?? 'qwen2.5-1.5b'
+          : mc.smart_model || avail[p]?.[0] || '',
+      );
+    } catch {
+      setHealth(null);
+      setLlmHealth(null);
+    } finally {
+      setCheckingPhone(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void checkConnectivity();
+    void refreshSidebarData();
+    const timer = window.setInterval(() => {
+      void refreshSidebarData();
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [checkConnectivity, refreshSidebarData]);
+
+  useEffect(() => {
+    feedBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages, running]);
+
+  const latestAssistantMsg = [...messages].reverse().find(m => m.role === 'assistant');
+  const latestUserMsg = [...messages].reverse().find(m => m.role === 'user');
+
+  // Sync transparent HTML class + native pywebview window size when mode/result changes
+  useEffect(() => {
+    const floatingTransparent = transparentMode && viewMode !== 'console';
+    document.documentElement.classList.toggle('transparent-window', floatingTransparent);
+    const hasHudContent = Boolean(running || latestAssistantMsg);
+    const measured =
+      floatingTransparent && viewMode === 'hud' && hudRootRef.current
+        ? Math.ceil(hudRootRef.current.getBoundingClientRect().height)
+        : 0;
+    getBridge()?.set_mode?.(viewMode, hasHudContent, measured);
+  }, [latestAssistantMsg, running, transparentMode, viewMode]);
+
+  // Measure exact rendered HUD card height with zero extra bottom gap
+  useEffect(() => {
+    if (!transparentMode || viewMode !== 'hud') return undefined;
+    const el = hudRootRef.current;
+    if (!el) return undefined;
+
+    const pushHeight = () => {
+      const h = Math.ceil(el.getBoundingClientRect().height);
+      if (h > 0) getBridge()?.set_hud_height?.(h);
+    };
+
+    pushHeight();
+    const ro = new ResizeObserver(() => pushHeight());
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [transparentMode, viewMode, running, latestAssistantMsg, voiceError]);
+
+  // Listen for native desktop_hud hooks (mode changes from tray/hotkey & native voice transcripts)
+  useEffect(() => {
+    const win = window as unknown as {
+      __peterPoolSetMode?: (mode: ViewMode) => void;
+      __peterPoolNewChat?: () => void;
+      __peterPoolLoadConv?: (cid: number) => void;
+      __peterPoolVoiceTranscript?: (text: string) => void;
+      __peterPoolVoicePartial?: (text: string) => void;
+      __peterPoolVoiceState?: (active: boolean, err?: string) => void;
+    };
+    win.__peterPoolSetMode = (mode: ViewMode) => {
+      if (mode === viewMode) {
+        if (morphTimerRef.current !== null) window.clearTimeout(morphTimerRef.current);
+        setMorphClass('');
+        window.requestAnimationFrame(() => {
+          setMorphClass(mode === 'console' ? 'pp-morph-expand-console' : 'pp-morph-expand-hud');
+        });
+        return;
+      }
+      switchViewMode(mode);
+    };
+    win.__peterPoolNewChat = () => {
+      handleNewChat();
+      switchViewMode('hud');
+    };
+    win.__peterPoolLoadConv = (cid: number) => {
+      void loadConversation(cid);
+      void refreshSidebarData();
+    };
+    win.__peterPoolVoiceTranscript = (text: string) => {
+      setListening(false);
+      setInput('');
+      if (text.trim()) {
+        setViewMode(v => (v === 'mini' ? 'hud' : v));
+        void handleSend(text.trim());
+      }
+    };
+    win.__peterPoolVoicePartial = (text: string) => {
+      setInput(text);
+    };
+    win.__peterPoolVoiceState = (active: boolean, err?: string) => {
+      setListening(active);
+      if (err) setVoiceError(err);
+    };
+    return () => {
+      delete win.__peterPoolSetMode;
+      delete win.__peterPoolNewChat;
+      delete win.__peterPoolLoadConv;
+      delete win.__peterPoolVoiceTranscript;
+      delete win.__peterPoolVoiceState;
+    };
+  });
+
+  const switchProviderOrModel = async (choice: ProviderChoice, modelOverride?: string) => {
+    setSwitchingProvider(true);
+    setPanelError(null);
+    setProviderDraft(choice);
+    const chosenModel =
+      choice === 'local'
+        ? ''
+        : modelOverride ||
+          modelConfig?.presets?.[choice]?.model ||
+          catalog[choice]?.[0] ||
+          '';
+    if (chosenModel) setSelectedModel(chosenModel);
+
+    try {
+      const res = await api.updateLlmConfig({
+        provider: choice,
+        smart_url: choice === 'local' ? '' : modelConfig?.presets?.[choice]?.url ?? '',
+        smart_model: chosenModel,
+      });
+      setModelConfig(res.models);
+      setSelectedModel(
+        choice === 'local'
+          ? catalog.local?.[0] ?? 'qwen2.5-1.5b'
+          : res.models.smart_model,
+      );
+      setHealth(prev =>
+        prev
+          ? {
+              ...prev,
+              model_mode: res.models.mode,
+              active_provider: res.models.provider,
+              smart_model: res.models.smart_model,
+            }
+          : prev,
+      );
+    } catch (err) {
+      setPanelError(err instanceof Error ? err.message : 'Failed to switch model');
+    } finally {
+      setSwitchingProvider(false);
+    }
+  };
+
+  const handleSaveAdvancedConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const res = await api.updateLlmConfig({
+        url: phoneUrlDraft.trim() || undefined,
+        provider: providerDraft,
+        smart_url:
+          providerDraft === 'local' ? '' : modelConfig?.presets?.[providerDraft]?.url ?? '',
+        smart_model: providerDraft === 'local' ? '' : selectedModel,
+        smart_api_key: smartKeyDraft.trim() || undefined,
+      });
+      setLlmHealth(res.health);
+      setModelConfig(res.models);
+      setSmartKeyDraft('');
+      setEditingPhoneUrl(false);
+    } catch (err) {
+      setPanelError(err instanceof Error ? err.message : 'Failed to save settings');
+    }
+  };
+
+  const handleStopRunning = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    stopSpeaking();
+    if (listening) {
+      recognitionRef.current?.stop();
+      setListening(false);
+    }
+    setRunning(false);
+    setLiveStage(null);
+    setLiveSteps([]);
+    setMessages(prev => [
+      ...prev,
+      {
+        id: `stop-${Date.now()}`,
+        role: 'assistant',
+        content: 'Stopped.',
+        modelUsed: 'stopped',
+      },
+    ]);
+  };
+
+  const loadConversation = async (convId: number) => {
+    try {
+      const res = await api.getMessages(convId);
+      setActiveConvId(convId);
+      setMessages(
+        res.messages
+          .filter((m: ConversationMessage) => m.role !== 'system')
+          .map((m: ConversationMessage) => ({
+            id: `db-${m.id}`,
+            role: m.role === 'user' ? 'user' : 'assistant',
+            content: m.content,
+          })),
+      );
+    } catch (err) {
+      setPanelError(err instanceof Error ? err.message : 'Failed to load conversation');
+    }
+  };
+
+  const handleNewChat = () => {
+    stopSpeaking();
+    setActiveConvId(null);
+    setMessages([]);
+    setPanelError(null);
+  };
+
+  const handleSend = useCallback(
+    async (promptOverride?: string) => {
+      const text = (promptOverride ?? input).trim();
+      if (!text || running) return;
+
+      if (!promptOverride) setInput('');
+      setPanelError(null);
+
+      setMessages(prev => [
+        ...prev,
+        { id: `u-${Date.now()}`, role: 'user', content: text },
+      ]);
+      setRunning(true);
+      setLiveStage({ agent: 'triage', message: 'Routing...' });
+      setLiveSteps([]);
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      try {
+        const res: AgentRunResponse = await api.runAgentStream(
+          text,
+          activeConvId,
+          evt => {
+            if (evt.type === 'stage') {
+              setLiveStage({ agent: evt.agent, message: evt.message });
+            } else if (evt.type === 'step') {
+              setLiveSteps(prev => [...prev, evt.step]);
+            }
+          },
+          controller.signal,
+        );
+        setActiveConvId(res.conversation_id);
+        setMessages(prev => [
+          ...prev,
+          {
+            id: `a-${Date.now()}`,
+            role: 'assistant',
+            content: res.reply,
+            intent: res.intent,
+            modelUsed: res.model_used,
+            steps: res.steps,
+            savedMemory: res.saved_memory,
+          },
+        ]);
+        if (voiceOutput && res.reply) {
+          speakText(res.reply, `auto-${Date.now()}`);
+        }
+        void refreshSidebarData();
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        const message = err instanceof Error ? err.message : 'Request failed';
+        setMessages(prev => [
+          ...prev,
+          {
+            id: `err-${Date.now()}`,
+            role: 'assistant',
+            content: message,
+            error: true,
+          },
+        ]);
+      } finally {
+        abortRef.current = null;
+        setRunning(false);
+        setLiveStage(null);
+        setLiveSteps([]);
+      }
+    },
+    [activeConvId, input, refreshSidebarData, running, speakText, voiceOutput],
+  );
+
+  const toggleVoiceInput = () => {
+    setVoiceError(null);
+    stopSpeaking();
+    const bridge = getBridge();
+    if (listening) {
+      recognitionRef.current?.stop();
+      if (transparentMode && bridge?.toggle_native_voice) {
+        void bridge.toggle_native_voice();
+      }
+      setListening(false);
+      return;
+    }
+
+    const win = window as unknown as {
+      SpeechRecognition?: new () => SpeechRecognitionLike;
+      webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+    };
+    const SpeechRec = win.SpeechRecognition ?? win.webkitSpeechRecognition;
+
+    // Inside native WebView2 or browsers without Web Speech API, use native mic -> /voice/transcribe
+    if ((transparentMode || !SpeechRec) && bridge?.toggle_native_voice) {
+      void bridge.toggle_native_voice().then(res => {
+        if (res?.error) {
+          setVoiceError(res.error);
+          setListening(false);
+        } else {
+          setListening(Boolean(res?.recording));
+        }
+      });
+      return;
+    }
+
+    if (!SpeechRec) {
+      setVoiceError('Speech recognition requires Edge or Chrome.');
+      return;
+    }
+
+    const recognition = new SpeechRec();
+    recognition.lang = 'en-US';
+    recognition.interimResults = true;
+    recognition.continuous = false;
+
+    let finalTranscript = '';
+
+    recognition.onresult = event => {
+      let combined = '';
+      for (let i = 0; i < event.results.length; i += 1) {
+        const result = event.results[i];
+        combined += result[0]?.transcript ?? '';
+        if (result.isFinal) finalTranscript = combined;
+      }
+      setInput(combined);
+    };
+
+    recognition.onerror = event => {
+      setVoiceError(`Mic error: ${event.error}`);
+      setListening(false);
+    };
+
+    recognition.onend = () => {
+      setListening(false);
+      const spoken = finalTranscript.trim();
+      if (spoken) void handleSend(spoken);
+    };
+
+    recognitionRef.current = recognition;
+    setListening(true);
+    recognition.start();
+  };
+
+  const handleCreateReminder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!remTitle.trim() || !remWhen.trim()) return;
+    setPanelError(null);
+    try {
+      await api.createReminder(remTitle.trim(), remWhen.trim());
+      setRemTitle('');
+      void refreshSidebarData();
+    } catch (err) {
+      setPanelError(err instanceof Error ? err.message : 'Failed to create reminder');
+    }
+  };
+
+  const handleCancelReminder = async (id: number) => {
+    try {
+      await api.cancelReminder(id);
+      void refreshSidebarData();
+    } catch (err) {
+      setPanelError(err instanceof Error ? err.message : 'Failed to cancel reminder');
+    }
+  };
+
+  const handleCreateMemory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!memKey.trim() || !memValue.trim()) return;
+    setPanelError(null);
+    try {
+      await api.saveMemory(memCategory, memKey.trim(), memValue.trim());
+      setMemKey('');
+      setMemValue('');
+      void refreshSidebarData();
+    } catch (err) {
+      setPanelError(err instanceof Error ? err.message : 'Failed to save memory');
+    }
+  };
+
+  const handleDeleteMemory = async (id: number) => {
+    try {
+      await api.deleteMemory(id);
+      void refreshSidebarData();
+    } catch (err) {
+      setPanelError(err instanceof Error ? err.message : 'Failed to delete memory');
+    }
+  };
+
+  const activeProvider: ProviderChoice =
+    modelConfig?.provider === 'groq' || modelConfig?.provider === 'gemini'
+      ? modelConfig.provider
+      : 'local';
+
+  const providerModels = catalog[activeProvider] ?? FALLBACK_CATALOG[activeProvider] ?? [];
+  const activeBrainText =
+    activeProvider === 'groq'
+      ? `Groq · ${modelConfig?.smart_model || providerModels[0]}`
+      : activeProvider === 'gemini'
+        ? `Gemini · ${modelConfig?.smart_model || providerModels[0]}`
+        : 'Note 9 · Qwen 2.5 1.5B';
+
+  const pendingRemindersCount = reminders.filter(r => r.status === 'pending').length;
+  const floatingTransparent = transparentMode && viewMode !== 'console';
+
+  const providerOptions: { value: ProviderChoice; label: string }[] = [
+    { value: 'local', label: 'Note 9' },
+    { value: 'groq', label: 'Groq' },
+    { value: 'gemini', label: 'Gemini' },
+  ];
+  const providerIndex = Math.max(
+    0,
+    providerOptions.findIndex(o => o.value === activeProvider),
+  );
+
+  const renderProviderAndModelControls = (stacked = false) => (
+    <div className={stacked ? 'flex w-full flex-col gap-2' : 'flex flex-nowrap items-center gap-1.5'}>
+      <div
+        role="radiogroup"
+        aria-label="Active LLM provider"
+        className={`relative grid grid-cols-3 rounded-full border border-white/[0.08] bg-[#101013] p-[3px] ${
+          stacked ? 'w-full' : 'shrink-0'
+        }`}
+      >
+        <div
+          aria-hidden="true"
+          style={{
+            width: 'calc((100% - 6px) / 3)',
+            transform: `translateX(${providerIndex * 100}%)`,
+          }}
+          className="pointer-events-none absolute bottom-[3px] left-[3px] top-[3px] rounded-full bg-[#fafafa] transition-transform duration-150 ease-out"
+        />
+        {providerOptions.map(opt => {
+          const selected = activeProvider === opt.value;
+          return (
+            <button
+              key={opt.value}
+              type="button"
+              role="radio"
+              aria-checked={selected}
+              disabled={switchingProvider}
+              onClick={() => void switchProviderOrModel(opt.value)}
+              className={`relative z-10 whitespace-nowrap rounded-full py-1 text-center text-[11px] font-medium transition-colors duration-150 disabled:opacity-50 ${
+                stacked ? 'px-2' : 'px-2.5'
+              } ${
+                selected ? 'text-[#111113]' : 'text-neutral-300 hover:text-white'
+              }`}
+            >
+              {opt.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {activeProvider !== 'local' && providerModels.length > 0 && (
+        <ModelPicker
+          models={providerModels}
+          value={selectedModel}
+          disabled={switchingProvider}
+          openUpward={stacked}
+          fullWidth={stacked}
+          maxMenuHeight={stacked ? 240 : 148}
+          onSelect={mid => void switchProviderOrModel(activeProvider, mid)}
+        />
+      )}
+    </div>
+  );
+
+  return (
+    <MotionConfig reducedMotion="user">
+      <div
+        className={`relative w-full overflow-hidden font-sans text-[#f0f0f0] ${
+          floatingTransparent ? 'h-screen bg-[#0b0b0b]' : 'min-h-screen bg-[#121212]'
+        }`}
+      >
+        {/* Subtle OpenMotion Aurora background stage (hidden in transparent floating modes) */}
+        {!floatingTransparent && (
+          <div className="pointer-events-none fixed inset-0 z-0">
+            <Aurora
+              colorStops={['#7A4DFF', '#E8459A', '#FFB547']}
+              amplitude={0.55}
+              blend={0.65}
+              speed={0.28}
+              glow={0.3}
+              brightness={0.65}
+              opacity={viewMode === 'console' ? 0.14 : 0.22}
+              mouseInteraction={false}
+              dpr={1.2}
+            />
+          </div>
+        )}
+
+        {/* MODE A: PURE BLACK DYNAMIC ISLAND (logo + 3 SpecularButton static glass pills) */}
+        {viewMode === 'mini' && (
+          <div
+            className={`relative z-10 flex items-center justify-center ${
+              floatingTransparent ? 'h-[44px] w-full p-0' : 'min-h-screen p-6'
+            }`}
+          >
+            <div
+              className={`flex flex-nowrap items-center justify-between gap-1.5 bg-black ${
+                floatingTransparent
+                  ? 'h-[44px] w-full rounded-full border border-white/[0.14] px-2.5'
+                  : 'h-[44px] rounded-full border border-white/[0.14] px-2.5 shadow-[0_18px_40px_-10px_rgba(0,0,0,0.85)]'
+              }`}
+            >
+              <div
+                title={`${activeBrainText} · Drag to move`}
+                className="pywebview-drag-region flex shrink-0 cursor-move items-center pl-0.5 pr-1"
+              >
+                <img
+                  src="/logo.png"
+                  alt="Peter Pool"
+                  draggable={false}
+                  className="h-7 w-7 shrink-0 rounded-full object-cover ring-1 ring-white/20"
+                />
+              </div>
+
+              <div className="flex shrink-0 items-center gap-1.5">
+                <SpecularButton
+                  staticOnly
+                  size="xs"
+                  radius={999}
+                  tint="#ffffff"
+                  tintOpacity={0.05}
+                  textColor="#f5f5f5"
+                  lineColor="#ffffff"
+                  baseColor="#525252"
+                  onClick={() => {
+                    handleNewChat();
+                    setViewMode('hud');
+                  }}
+                >
+                  <MessageSquarePlus className="h-3 w-3" />
+                  <span>New Chat</span>
+                </SpecularButton>
+
+                <SpecularButton
+                  staticOnly
+                  size="xs"
+                  radius={999}
+                  tint={running || listening ? '#dc2626' : '#ffffff'}
+                  tintOpacity={running || listening ? 0.5 : 0.05}
+                  textColor="#ffffff"
+                  lineColor="#ffffff"
+                  baseColor={running || listening ? '#ef4444' : '#3a3a40'}
+                  onClick={running ? handleStopRunning : toggleVoiceInput}
+                  title={running ? 'Stop' : listening ? 'Stop Mic' : 'Voice'}
+                >
+                  {running ? (
+                    <>
+                      <Square className="h-3 w-3 fill-current" />
+                      <span>Stop</span>
+                    </>
+                  ) : (
+                    <MicToggle active={listening} size={14} color={listening ? '#ffffff' : '#a5a5b0'} />
+                  )}
+                </SpecularButton>
+
+                <SpecularButton
+                  staticOnly
+                  size="xs"
+                  radius={999}
+                  tint="#ffffff"
+                  tintOpacity={0.08}
+                  textColor="#ffffff"
+                  lineColor="#ffffff"
+                  baseColor="#666666"
+                  onClick={() => setViewMode('hud')}
+                >
+                  <PanelTop className="h-3 w-3" />
+                  <span>Overlay</span>
+                </SpecularButton>
+              </div>
+
+              {transparentMode && (
+                <button
+                  type="button"
+                  onClick={() => getBridge()?.hide_to_tray?.()}
+                  title="Minimize to System Tray"
+                  className="btn-interactive inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-neutral-400 hover:bg-white/10 hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* MODE B: DARK / BLACK FLOATING OVERLAY MATCHING FULL UI & ISLAND */}
+        {viewMode === 'hud' && (
+          <div
+            className={`relative z-10 mx-auto flex flex-col overflow-hidden ${
+              floatingTransparent
+                ? 'w-full gap-0 bg-[#0b0b0b] p-0'
+                : 'min-h-screen max-w-xl justify-center gap-3 p-6'
+            }`}
+          >
+            <div
+              ref={hudRootRef}
+              className={`overflow-visible bg-[#101012] text-[#f0f0f0] ${
+                floatingTransparent
+                  ? 'border border-white/[0.12]'
+                  : 'rounded-[28px] border border-white/[0.14] shadow-[0_24px_64px_-12px_rgba(0,0,0,0.75)]'
+              } ${morphClass}`}
+            >
+              {/* Top Bar inside Dark Overlay (draggable in desktop overlay) */}
+              <div className="pywebview-drag-region flex cursor-move flex-nowrap items-center justify-between gap-2 border-b border-white/[0.08] px-3.5 py-2">
+                {renderProviderAndModelControls(false)}
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => switchViewMode('mini')}
+                    className="btn-interactive whitespace-nowrap rounded-full border border-white/[0.08] bg-[#161616] px-2.5 py-1 text-[11px] font-medium text-neutral-300 hover:border-white/20 hover:text-white"
+                  >
+                    Island
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => switchViewMode('console')}
+                    className="btn-interactive whitespace-nowrap rounded-full border border-white/[0.08] bg-[#161616] px-2.5 py-1 text-[11px] font-medium text-neutral-300 hover:border-white/20 hover:text-white"
+                  >
+                    Full UI
+                  </button>
+                  {transparentMode && (
+                    <button
+                      type="button"
+                      onClick={() => getBridge()?.minimize_window?.()}
+                      title="Minimize to Taskbar"
+                      className="btn-interactive rounded-full border border-white/[0.08] bg-[#161616] p-1 text-neutral-400 hover:border-white/25 hover:text-white"
+                    >
+                      <Minus className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                  {transparentMode && (
+                    <button
+                      type="button"
+                      onClick={() => getBridge()?.hide_to_tray?.()}
+                      title="Close to System Tray"
+                      className="btn-interactive rounded-full border border-white/[0.08] bg-[#161616] p-1 text-neutral-400 hover:border-rose-500/40 hover:text-rose-400"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Hero Action SpecularButton Pill (static CSS rim, 0 lag) + Prompt Input */}
+              <div className="px-5 pb-3 pt-3">
+                <div className="mb-2.5 flex items-center justify-center">
+                  <SpecularButton
+                    staticOnly
+                    size="sm"
+                    radius={999}
+                    tint={running || listening ? '#dc2626' : '#ffffff'}
+                    tintOpacity={running || listening ? 0.5 : 0.06}
+                    textColor="#f5f5f5"
+                    lineColor="#ffffff"
+                    baseColor={running || listening ? '#ef4444' : '#525252'}
+                    className="h-9 px-5 text-xs"
+                    onClick={running ? handleStopRunning : toggleVoiceInput}
+                  >
+                    {running ? (
+                      <>
+                        <Square className="h-3.5 w-3.5 fill-current" />
+                        <span>Stop Task</span>
+                      </>
+                    ) : listening ? (
+                      <>
+                        <MicToggle active size={14} color="#ffffff" />
+                        <span>Listening...</span>
+                      </>
+                    ) : (
+                      <>
+                        <MicToggle active={false} size={14} color="#f5f5f5" />
+                        <span>Ask Peter Pool</span>
+                      </>
+                    )}
+                  </SpecularButton>
+                </div>
+
+                <form
+                  onSubmit={e => {
+                    e.preventDefault();
+                    void handleSend();
+                  }}
+                  className="flex items-center gap-2 rounded-2xl border border-white/[0.09] bg-[#141414] px-3.5 py-1.5"
+                >
+                  <input
+                    ref={hudInputRef}
+                    type="text"
+                    value={input}
+                    onChange={e => setInput(e.target.value)}
+                    placeholder={
+                      listening
+                        ? 'Listening... stops automatically when you pause'
+                        : 'Command, open app, play video, or ask...'
+                    }
+                    className="h-9 min-w-0 flex-1 bg-transparent text-sm text-white placeholder-neutral-500 focus:outline-none"
+                  />
+                  <SpecularSendButton
+                    compact
+                    running={running}
+                    canSend={Boolean(input.trim())}
+                    onStop={handleStopRunning}
+                  />
+                </form>
+
+                {voiceError && (
+                  <p className="mt-2 text-center text-xs text-rose-400">{voiceError}</p>
+                )}
+              </div>
+
+              {/* Hairline Divider + 4-Action Dark Monochrome Dock */}
+              <div className="border-t border-white/[0.08] bg-[#101010] px-4 py-2">
+                <div className="grid grid-cols-4 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => hudInputRef.current?.focus()}
+                    className="btn-interactive flex flex-col items-center gap-1 rounded-2xl py-2 text-white hover:bg-white/[0.07]"
+                  >
+                    <Search className="h-4 w-4" />
+                    <span className="text-[11px] font-medium">Command</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={toggleVoiceInput}
+                    className={`btn-interactive flex flex-col items-center gap-1 rounded-2xl py-2 ${
+                      listening
+                        ? 'bg-white text-black'
+                        : 'text-neutral-400 hover:bg-white/[0.07] hover:text-white'
+                    }`}
+                  >
+                    <MicToggle active={listening} size={16} color={listening ? '#000000' : '#a5a5b0'} />
+                    <span className="text-[11px] font-medium">Voice</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleNewChat}
+                    className="btn-interactive flex flex-col items-center gap-1 rounded-2xl py-2 text-neutral-400 hover:bg-white/[0.07] hover:text-white"
+                  >
+                    <MessageSquarePlus className="h-4 w-4" />
+                    <span className="text-[11px] font-medium">New Chat</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => switchViewMode('console')}
+                    className="btn-interactive flex flex-col items-center gap-1 rounded-2xl py-2 text-neutral-400 hover:bg-white/[0.07] hover:text-white"
+                  >
+                    <LayoutGrid className="h-4 w-4" />
+                    <span className="text-[11px] font-medium">Console</span>
+                  </button>
+                </div>
+              </div>
+              {/* Unified Status / Reply Section inside exact HUD bounds */}
+              {running && (
+                <div className="border-t border-white/[0.08] bg-[#111111] px-4 py-2.5 text-xs text-neutral-200">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-white" />
+                    <span className="shrink-0 rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-neutral-200">
+                      {liveStage?.agent ?? 'agent'}
+                    </span>
+                    <span className="truncate text-neutral-300">
+                      {liveStage?.message ?? 'Running...'}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {latestAssistantMsg && !running && (
+                <div
+                  className={`max-h-[210px] overflow-y-auto border-t border-white/[0.08] bg-[#0f0f0f] px-4 py-3 text-neutral-100 ${
+                    latestAssistantMsg.error ? 'bg-red-950/30' : ''
+                  }`}
+                >
+                  {latestUserMsg && (
+                    <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#161616] px-2.5 py-1.5 text-xs text-neutral-300">
+                      <span className="min-w-0 flex-1 truncate">
+                        <span className="mr-1.5 text-neutral-500">You:</span>
+                        {latestUserMsg.content}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => copyText(latestUserMsg.content, `hud-in-${latestUserMsg.id}`)}
+                        title="Copy input message"
+                        className="btn-interactive shrink-0 rounded p-1 text-neutral-400 hover:bg-white/[0.08] hover:text-white"
+                      >
+                        {copiedId === `hud-in-${latestUserMsg.id}` ? (
+                          <Check className="h-3 w-3 text-emerald-400" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      {latestAssistantMsg.modelUsed && (
+                        <span className="mb-1 inline-block rounded-full bg-white/10 px-2 py-0.5 font-mono text-[10px] text-neutral-300">
+                          {latestAssistantMsg.modelUsed}
+                        </span>
+                      )}
+                      <p className="whitespace-pre-wrap text-sm leading-relaxed text-neutral-100">
+                        {latestAssistantMsg.content}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => copyText(latestAssistantMsg.content, `hud-out-${latestAssistantMsg.id}`)}
+                        title="Copy response"
+                        className="btn-interactive rounded-lg border border-white/[0.08] p-1.5 text-neutral-400 hover:text-white"
+                      >
+                        {copiedId === `hud-out-${latestAssistantMsg.id}` ? (
+                          <Check className="h-3.5 w-3.5 text-emerald-400" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => speakText(latestAssistantMsg.content, `hud-${latestAssistantMsg.id}`)}
+                        title={speakingId === `hud-${latestAssistantMsg.id}` ? 'Stop speaking' : 'Speak response'}
+                        className={`btn-interactive rounded-lg border p-1.5 ${
+                          speakingId === `hud-${latestAssistantMsg.id}`
+                            ? 'border-rose-500/50 bg-rose-500/20 text-rose-300'
+                            : 'border-white/[0.08] text-neutral-400 hover:text-white'
+                        }`}
+                      >
+                        {speakingId === `hud-${latestAssistantMsg.id}` ? (
+                          <Square className="h-3.5 w-3.5 fill-current" />
+                        ) : (
+                          <Volume2 className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  {latestAssistantMsg.steps && latestAssistantMsg.steps.length > 0 && (
+                    <div className="mt-2.5 space-y-1.5 border-t border-white/[0.07] pt-2.5">
+                      {latestAssistantMsg.steps.map((step, idx) => (
+                        <StepBadge key={`hud-step-${idx}`} step={step} />
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* MODE C: CLEAN 2-ZONE AMICRO FULL-SCREEN CONSOLE */}
+        {viewMode === 'console' && (
+          <div
+            className={`relative z-10 flex h-screen w-full overflow-hidden bg-[#121212] ${morphClass}`}
+          >
+            {/* Left Rail */}
+            <aside className="hidden w-68 shrink-0 flex-col border-r border-white/[0.07] bg-[#141414] md:flex">
+              {/* Brand */}
+              <div className="flex items-center justify-between px-4 py-4">
+                <div className="flex items-center gap-2.5">
+                  <img
+                    src="/logo.png"
+                    alt="Peter Pool"
+                    className="h-8 w-8 rounded-full object-cover ring-1 ring-white/15"
+                  />
+                  <div>
+                    <BlurText
+                      text="Peter Pool"
+                      trigger="load"
+                      animateBy="letters"
+                      delay={20}
+                      className="text-sm font-semibold tracking-[-0.015em] text-white"
+                    />
+                    <p className="text-[11px] text-neutral-500">Desktop Agent</p>
+                  </div>
+                </div>
+              </div>
+
+              {/* Primary New Chat button */}
+              <div className="px-3 pb-3">
+                <button
+                  type="button"
+                  onClick={handleNewChat}
+                  className="btn-interactive flex w-full items-center justify-center gap-2 rounded-xl bg-white px-3 py-2 text-xs font-semibold text-black hover:bg-neutral-200"
+                >
+                  <MessageSquarePlus className="h-3.5 w-3.5" />
+                  <span>New Chat</span>
+                </button>
+              </div>
+
+              {/* Conversation History */}
+              <div className="min-h-0 flex-1 overflow-y-auto px-3 py-1">
+                <p className="mb-2 px-2 text-[11px] font-medium uppercase tracking-wider text-neutral-500">
+                  Sessions
+                </p>
+                {conversations.length === 0 ? (
+                  <p className="px-2 py-4 text-xs text-neutral-500">No sessions yet.</p>
+                ) : (
+                  <div className="space-y-1">
+                    {conversations.map(c => {
+                      const active = c.id === activeConvId;
+                      return (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() => void loadConversation(c.id)}
+                          className={`btn-interactive flex w-full flex-col rounded-xl px-3 py-2 text-left ${
+                            active
+                              ? 'bg-[#2a2a2a] text-white'
+                              : 'text-neutral-400 hover:bg-white/[0.04] hover:text-neutral-200'
+                          }`}
+                        >
+                          <span className="truncate text-xs font-medium">
+                            {c.title || `Session #${c.id}`}
+                          </span>
+                          <span className="mt-0.5 text-[10px] text-neutral-500">
+                            {formatTimeShort(c.updated_at)}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Bottom Model & Phone Controls */}
+              <div className="border-t border-white/[0.07] p-3">
+                <div className="rounded-2xl border border-white/[0.07] bg-[#161616] p-3 shadow-[0_4px_24px_-4px_rgba(0,0,0,0.5),inset_0_1px_0_0_rgba(255,255,255,0.06)]">
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="text-[11px] font-medium text-neutral-400">
+                      Active Brain
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => void checkConnectivity()}
+                        title={health ? 'Ping Note 9 & refresh models' : 'Backend offline — click to retry'}
+                        className="rounded p-1 text-neutral-400 hover:bg-white/[0.06] hover:text-white"
+                      >
+                        <Smartphone
+                          className={`h-3.5 w-3.5 ${
+                            checkingPhone
+                              ? 'animate-pulse text-white'
+                              : llmHealth?.reachable
+                                ? 'text-emerald-400'
+                                : 'text-neutral-500'
+                          }`}
+                        />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingPhoneUrl(v => !v)}
+                        title="Endpoint & API key settings"
+                        className="rounded p-1 text-neutral-400 hover:bg-white/[0.06] hover:text-white"
+                      >
+                        <Settings2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                  {renderProviderAndModelControls(true)}
+                </div>
+              </div>
+            </aside>
+
+            {/* Main Chat Stage */}
+            <div className="relative flex min-w-0 flex-1 flex-col bg-[#121212]/90">
+              {/* Top Bar */}
+              <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-white/[0.07] px-5">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={handleNewChat}
+                    className="btn-interactive flex items-center gap-1 rounded-full border border-white/[0.08] bg-[#161616] px-2.5 py-1 text-xs text-neutral-200 hover:bg-[#2a2a2a] md:hidden"
+                  >
+                    <MessageSquarePlus className="h-3.5 w-3.5" />
+                    <span>New</span>
+                  </button>
+                  <span className="truncate text-sm font-medium tracking-[-0.01em] text-white">
+                    {activeConvId ? `Session #${activeConvId}` : 'New Chat'}
+                  </span>
+                  <span className="hidden rounded-full border border-white/[0.07] bg-[#161616] px-2.5 py-0.5 font-mono text-[11px] text-neutral-400 sm:inline-block">
+                    {activeBrainText}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {speakingId && (
+                    <button
+                      type="button"
+                      onClick={stopSpeaking}
+                      title="Stop speech output"
+                      className="btn-interactive flex items-center gap-1.5 rounded-full border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/25"
+                    >
+                      <Square className="h-3 w-3 fill-current" />
+                      <span>Stop Voice</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !voiceOutput;
+                      setVoiceOutput(next);
+                      if (!next) stopSpeaking();
+                    }}
+                    title="Toggle spoken voice replies"
+                    className={`btn-interactive flex h-8 w-8 items-center justify-center rounded-full border ${
+                      voiceOutput
+                        ? 'border-white/25 bg-white text-black'
+                        : 'border-white/[0.07] bg-[#161616] text-neutral-400 hover:text-white'
+                    }`}
+                  >
+                    {voiceOutput ? (
+                      <Volume2 className="h-3.5 w-3.5" />
+                    ) : (
+                      <VolumeX className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => switchViewMode('hud')}
+                    className="btn-interactive flex items-center gap-1.5 rounded-full border border-white/[0.07] bg-[#161616] px-3 py-1.5 text-xs font-medium text-neutral-300 hover:border-white/[0.18] hover:text-white"
+                  >
+                    <PanelTop className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">Floating UI</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => switchViewMode('mini')}
+                    className="btn-interactive rounded-full border border-white/[0.07] bg-[#161616] px-3 py-1.5 text-xs font-medium text-neutral-300 hover:border-white/[0.18] hover:text-white"
+                  >
+                    Island
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setDrawerOpen(v => !v)}
+                    className={`btn-interactive flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium ${
+                      drawerOpen
+                        ? 'border-white/20 bg-[#2a2a2a] text-white'
+                        : 'border-white/[0.07] bg-[#161616] text-neutral-300 hover:border-white/[0.18] hover:text-white'
+                    }`}
+                  >
+                    <PanelRight className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">Workspace</span>
+                    <span className="rounded-full bg-white/10 px-1.5 text-[10px]">
+                      {pendingRemindersCount + memories.length}
+                    </span>
+                  </button>
+
+                  {transparentMode && (
+                    <button
+                      type="button"
+                      onClick={() => getBridge()?.minimize_window?.()}
+                      title="Minimize to Taskbar"
+                      className="btn-interactive rounded-full border border-white/[0.07] bg-[#161616] p-1.5 text-neutral-400 hover:border-white/25 hover:text-white"
+                    >
+                      <Minus className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+
+                  {transparentMode && (
+                    <button
+                      type="button"
+                      onClick={() => getBridge()?.hide_to_tray?.()}
+                      title="Close to System Tray"
+                      className="btn-interactive rounded-full border border-white/[0.07] bg-[#161616] p-1.5 text-neutral-400 hover:border-rose-500/40 hover:text-rose-400"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              </header>
+
+              {/* Endpoint / API Key Popover */}
+              <AnimatePresence>
+                {editingPhoneUrl && (
+                  <motion.form
+                    initial={{ opacity: 0, y: -6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -6 }}
+                    transition={{ duration: 0.16, ease: AMICRO_EASE }}
+                    onSubmit={handleSaveAdvancedConfig}
+                    className="absolute bottom-20 left-4 z-30 flex w-80 flex-col gap-2.5 rounded-2xl border border-white/10 bg-[#161616] p-4 shadow-2xl"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-white">
+                        Connection Settings
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setEditingPhoneUrl(false)}
+                        className="text-neutral-400 hover:text-white"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <label className="text-[11px] text-neutral-400">
+                      Note 9 Server URL
+                      <input
+                        type="text"
+                        value={phoneUrlDraft}
+                        onChange={e => setPhoneUrlDraft(e.target.value)}
+                        className="mt-1 w-full rounded-xl border border-white/[0.08] bg-[#0d0d0d] px-3 py-1.5 text-xs text-white focus:border-white/25 focus:outline-none"
+                      />
+                    </label>
+                    <label className="text-[11px] text-neutral-400">
+                      Override Smart API Key (optional)
+                      <input
+                        type="password"
+                        value={smartKeyDraft}
+                        onChange={e => setSmartKeyDraft(e.target.value)}
+                        placeholder="Uses .env key if empty"
+                        className="mt-1 w-full rounded-xl border border-white/[0.08] bg-[#0d0d0d] px-3 py-1.5 text-xs text-white focus:border-white/25 focus:outline-none"
+                      />
+                    </label>
+                    <button
+                      type="submit"
+                      className="rounded-xl bg-white py-1.5 text-xs font-semibold text-black hover:bg-neutral-200"
+                    >
+                      Save
+                    </button>
+                  </motion.form>
+                )}
+              </AnimatePresence>
+
+              {/* Message Feed */}
+              <div className="min-h-0 flex-1 overflow-y-auto">
+                <div className="mx-auto flex min-h-full max-w-3xl flex-col px-5 py-6">
+                  {messages.length === 0 && (
+                    <div className="my-auto flex flex-col items-center py-10 text-center">
+                      <img
+                        src="/logo.png"
+                        alt="Peter Pool"
+                        className="mb-4 h-12 w-12 rounded-full object-cover ring-1 ring-white/15"
+                      />
+                      <h1 className="text-xl font-semibold tracking-[-0.019em] text-white">
+                        How can I help on your PC?
+                      </h1>
+                      <p className="mt-1.5 max-w-md text-xs text-neutral-400">
+                        Launch apps, auto-play YouTube or Spotify, write notes, send WhatsApp
+                        messages, or manage reminders.
+                      </p>
+
+                      <div className="mt-6 grid w-full max-w-xl grid-cols-1 gap-2 sm:grid-cols-2">
+                        {QUICK_COMMANDS.map(cmd => (
+                          <button
+                            key={cmd}
+                            type="button"
+                            disabled={running}
+                            onClick={() => void handleSend(cmd)}
+                            className="btn-interactive rounded-2xl border border-white/[0.07] bg-[#161616] px-4 py-3 text-left text-xs text-neutral-300 hover:border-white/[0.18] hover:text-white"
+                          >
+                            {cmd}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="space-y-4">
+                    {messages.map(msg => (
+                      <div
+                        key={msg.id}
+                        className={`ui-enter flex flex-col gap-2 ${
+                          msg.role === 'user' ? 'items-end' : 'items-start'
+                        }`}
+                      >
+                        <div
+                          className={`max-w-[86%] rounded-2xl px-4 py-3 text-sm leading-relaxed ${
+                            msg.role === 'user'
+                              ? 'bg-[#2a2a2a] text-white'
+                              : msg.error
+                                ? 'border border-rose-500/30 bg-rose-500/10 text-rose-200'
+                                : 'border border-white/[0.07] bg-[#161616] text-neutral-100 shadow-[0_4px_24px_-4px_rgba(0,0,0,0.4)]'
+                          }`}
+                        >
+                          {msg.role === 'assistant' && msg.modelUsed && (
+                            <div className="mb-1.5">
+                              <span className="rounded-full bg-white/[0.06] px-2 py-0.5 font-mono text-[10px] text-neutral-400">
+                                {msg.modelUsed}
+                              </span>
+                            </div>
+                          )}
+                          <div className="flex items-start gap-2.5">
+                            <p className="flex-1 whitespace-pre-wrap">{msg.content}</p>
+                            <div className="mt-0.5 flex shrink-0 items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => copyText(msg.content, `copy-${msg.id}`)}
+                                className="btn-interactive rounded-lg p-1 text-neutral-400 hover:bg-white/[0.08] hover:text-white"
+                                title={msg.role === 'user' ? 'Copy input message' : 'Copy reply'}
+                              >
+                                {copiedId === `copy-${msg.id}` ? (
+                                  <Check className="h-3.5 w-3.5 text-emerald-400" />
+                                ) : (
+                                  <Copy className="h-3.5 w-3.5" />
+                                )}
+                              </button>
+                              {msg.role === 'assistant' && !msg.error && (
+                                <button
+                                  type="button"
+                                  onClick={() => speakText(msg.content, `msg-${msg.id}`)}
+                                  className={`btn-interactive rounded-lg p-1 ${
+                                    speakingId === `msg-${msg.id}`
+                                      ? 'bg-rose-500/20 text-rose-300 hover:bg-rose-500/30'
+                                      : 'text-neutral-500 hover:bg-white/[0.06] hover:text-white'
+                                  }`}
+                                  title={speakingId === `msg-${msg.id}` ? 'Stop speaking' : 'Speak reply'}
+                                >
+                                  {speakingId === `msg-${msg.id}` ? (
+                                    <Square className="h-3.5 w-3.5 fill-current" />
+                                  ) : (
+                                    <Volume2 className="h-3.5 w-3.5" />
+                                  )}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        {msg.savedMemory && (
+                          <div className="flex items-center gap-1.5 rounded-xl border border-white/[0.07] bg-[#161616] px-3 py-1 text-xs text-neutral-300">
+                            <Brain className="h-3.5 w-3.5 text-neutral-400" />
+                            <span>
+                              Saved [{msg.savedMemory.category}]:{' '}
+                              <strong>{msg.savedMemory.key}</strong> = {msg.savedMemory.value}
+                            </span>
+                          </div>
+                        )}
+
+                        {msg.steps && msg.steps.length > 0 && (
+                          <div className="w-full max-w-[86%] space-y-1.5 rounded-2xl border border-white/[0.07] bg-[#161616] p-3">
+                            <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-neutral-500">
+                              <Wrench className="h-3 w-3" />
+                              Executed ({msg.steps.length})
+                            </div>
+                            {msg.steps.map((step, idx) => (
+                              <StepBadge key={`${msg.id}-step-${idx}`} step={step} />
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+
+                    {running && (
+                      <div className="ui-enter space-y-2 rounded-2xl border border-white/[0.07] bg-[#161616] px-4 py-3 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <RefreshCw className="h-3.5 w-3.5 animate-spin text-white" />
+                            <span className="rounded bg-white/[0.08] px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-neutral-200">
+                              {liveStage?.agent ?? 'agent'}
+                            </span>
+                            <span className="text-neutral-400">
+                              {liveStage?.message ?? 'Running...'}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={handleStopRunning}
+                            className="rounded-lg bg-rose-500/20 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/30"
+                          >
+                            Stop
+                          </button>
+                        </div>
+                        {liveSteps.length > 0 && (
+                          <div className="space-y-1.5">
+                            {liveSteps.map((step, idx) => (
+                              <StepBadge key={`live-${idx}`} step={step} />
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <div ref={feedBottomRef} />
+                  </div>
+                </div>
+              </div>
+
+              {/* Bottom Composer */}
+              <div className="shrink-0 px-5 pb-5 pt-2">
+                <form
+                  onSubmit={e => {
+                    e.preventDefault();
+                    void handleSend();
+                  }}
+                  className="mx-auto max-w-3xl rounded-2xl border border-white/[0.09] bg-[#161616] p-2.5 shadow-[0_4px_24px_-4px_rgba(0,0,0,0.5),inset_0_1px_0_0_rgba(255,255,255,0.06)]"
+                >
+                  {voiceError && (
+                    <p className="mb-2 px-2 text-xs text-amber-300">{voiceError}</p>
+                  )}
+                  <div className="flex items-end gap-2">
+                    <button
+                      type="button"
+                      onClick={toggleVoiceInput}
+                      title={listening ? 'Stop mic' : 'Speak command'}
+                      className={`btn-interactive flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border ${
+                        listening
+                          ? 'border-rose-500/60 bg-rose-500/20 text-rose-200'
+                          : 'border-white/[0.07] bg-[#1e1e1e] text-neutral-300 hover:text-white'
+                      }`}
+                    >
+                      <MicToggle active={listening} size={16} color={listening ? '#fecdd3' : '#a5a5b0'} />
+                    </button>
+
+                    <textarea
+                      rows={1}
+                      value={input}
+                      onChange={e => setInput(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter' && !e.shiftKey) {
+                          e.preventDefault();
+                          void handleSend();
+                        }
+                      }}
+                      placeholder={
+                        listening
+                          ? 'Listening... speak your command'
+                          : 'Message Peter Pool (Enter to send)...'
+                      }
+                      className="max-h-36 min-h-[40px] flex-1 resize-none bg-transparent px-2 py-2 text-sm text-white placeholder-neutral-500 focus:outline-none"
+                    />
+
+                    <SpecularSendButton
+                      running={running}
+                      canSend={Boolean(input.trim())}
+                      onStop={handleStopRunning}
+                    />
+                  </div>
+                </form>
+              </div>
+            </div>
+
+            {/* Slide-Over Workspace Drawer (Reminders, Memory, Tasks — never squishes main stage) */}
+            <AnimatePresence>
+              {drawerOpen && (
+                <motion.aside
+                  initial={{ opacity: 0, x: 20 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  exit={{ opacity: 0, x: 20 }}
+                  transition={{
+                    duration: 0.22,
+                    ease: AMICRO_EASE,
+                  }}
+                  style={{ transitionTimingFunction: `cubic-bezier(${AMICRO_EXIT.join(',')})` }}
+                  className="flex w-80 shrink-0 flex-col border-l border-white/[0.07] bg-[#161616] p-4"
+                >
+                  <div className="mb-3 flex items-center justify-between">
+                    <span className="text-xs font-semibold uppercase tracking-wider text-neutral-400">
+                      Workspace
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setDrawerOpen(false)}
+                      className="rounded-lg p-1 text-neutral-400 hover:bg-white/[0.06] hover:text-white"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  <div className="mb-3 grid grid-cols-3 gap-1 rounded-full border border-white/5 bg-[#121212] p-1 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setRightTab('reminders')}
+                      className={`btn-interactive flex items-center justify-center gap-1 rounded-full py-1.5 font-medium ${
+                        rightTab === 'reminders'
+                          ? 'bg-[#2a2a2a] text-white'
+                          : 'text-[#767676] hover:text-white'
+                      }`}
+                    >
+                      <Bell className="h-3 w-3" />
+                      <span>{pendingRemindersCount}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRightTab('memories')}
+                      className={`btn-interactive flex items-center justify-center gap-1 rounded-full py-1.5 font-medium ${
+                        rightTab === 'memories'
+                          ? 'bg-[#2a2a2a] text-white'
+                          : 'text-[#767676] hover:text-white'
+                      }`}
+                    >
+                      <Brain className="h-3 w-3" />
+                      <span>{memories.length}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRightTab('tasks')}
+                      className={`btn-interactive flex items-center justify-center gap-1 rounded-full py-1.5 font-medium ${
+                        rightTab === 'tasks'
+                          ? 'bg-[#2a2a2a] text-white'
+                          : 'text-[#767676] hover:text-white'
+                      }`}
+                    >
+                      <Clock className="h-3 w-3" />
+                      <span>{tasks.length}</span>
+                    </button>
+                  </div>
+
+                  {panelError && (
+                    <div className="mb-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                      {panelError}
+                    </div>
+                  )}
+
+                  {rightTab === 'reminders' && (
+                    <div className="flex min-h-0 flex-1 flex-col gap-3">
+                      <form onSubmit={handleCreateReminder} className="space-y-1.5">
+                        <input
+                          type="text"
+                          value={remTitle}
+                          onChange={e => setRemTitle(e.target.value)}
+                          placeholder="Reminder title..."
+                          className="w-full rounded-xl border border-white/[0.07] bg-[#0d0d0d] px-3 py-1.5 text-xs text-white placeholder-neutral-500 focus:border-white/20 focus:outline-none"
+                        />
+                        <div className="flex gap-1.5">
+                          <input
+                            type="text"
+                            value={remWhen}
+                            onChange={e => setRemWhen(e.target.value)}
+                            placeholder="7 PM / in 15 minutes"
+                            className="min-w-0 flex-1 rounded-xl border border-white/[0.07] bg-[#0d0d0d] px-3 py-1.5 text-xs text-white placeholder-neutral-500 focus:border-white/20 focus:outline-none"
+                          />
+                          <button
+                            type="submit"
+                            className="btn-interactive flex items-center gap-1 rounded-xl bg-[#2a2a2a] px-3 py-1.5 text-xs font-medium text-white hover:bg-white hover:text-black"
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </form>
+
+                      <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-1">
+                        {reminders.length === 0 ? (
+                          <p className="py-6 text-center text-xs text-neutral-500">
+                            No reminders.
+                          </p>
+                        ) : (
+                          reminders.map(r => (
+                            <div
+                              key={r.id}
+                              className="flex items-start justify-between gap-2 rounded-xl border border-white/[0.07] bg-[#121212] p-2.5 text-xs"
+                            >
+                              <div className="min-w-0">
+                                <p className="font-medium text-neutral-200">{r.title}</p>
+                                <p className="mt-0.5 text-[11px] text-neutral-500">
+                                  {formatTimeShort(r.remind_at)} · {r.status}
+                                </p>
+                              </div>
+                              {r.status === 'pending' && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCancelReminder(r.id)}
+                                  className="rounded p-1 text-neutral-500 hover:bg-white/[0.06] hover:text-rose-400"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {rightTab === 'memories' && (
+                    <div className="flex min-h-0 flex-1 flex-col gap-3">
+                      <form onSubmit={handleCreateMemory} className="space-y-1.5">
+                        <div className="flex gap-1.5">
+                          <select
+                            value={memCategory}
+                            onChange={e => setMemCategory(e.target.value)}
+                            className="rounded-xl border border-white/[0.07] bg-[#0d0d0d] px-2 py-1.5 text-xs text-neutral-200 focus:outline-none"
+                          >
+                            <option value="preference">preference</option>
+                            <option value="project">project</option>
+                            <option value="fact">fact</option>
+                          </select>
+                          <input
+                            type="text"
+                            value={memKey}
+                            onChange={e => setMemKey(e.target.value)}
+                            placeholder="Key"
+                            className="min-w-0 flex-1 rounded-xl border border-white/[0.07] bg-[#0d0d0d] px-2.5 py-1.5 text-xs text-white placeholder-neutral-500 focus:border-white/20 focus:outline-none"
+                          />
+                        </div>
+                        <div className="flex gap-1.5">
+                          <input
+                            type="text"
+                            value={memValue}
+                            onChange={e => setMemValue(e.target.value)}
+                            placeholder="Value"
+                            className="min-w-0 flex-1 rounded-xl border border-white/[0.07] bg-[#0d0d0d] px-2.5 py-1.5 text-xs text-white placeholder-neutral-500 focus:border-white/20 focus:outline-none"
+                          />
+                          <button
+                            type="submit"
+                            className="btn-interactive flex items-center gap-1 rounded-xl bg-[#2a2a2a] px-3 py-1.5 text-xs font-medium text-white hover:bg-white hover:text-black"
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </form>
+
+                      <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-1">
+                        {memories.length === 0 ? (
+                          <p className="py-6 text-center text-xs text-neutral-500">
+                            No saved memories.
+                          </p>
+                        ) : (
+                          memories.map(m => (
+                            <div
+                              key={m.id}
+                              className="flex items-start justify-between gap-2 rounded-xl border border-white/[0.07] bg-[#121212] p-2.5 text-xs"
+                            >
+                              <div className="min-w-0">
+                                <span className="inline-block rounded bg-white/[0.07] px-1.5 py-0.5 text-[10px] uppercase tracking-wider text-neutral-300">
+                                  {m.category}
+                                </span>
+                                <p className="mt-1 font-medium text-neutral-200">{m.key}</p>
+                                <p className="break-words text-neutral-400">{m.value}</p>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteMemory(m.id)}
+                                className="rounded p-1 text-neutral-500 hover:bg-white/[0.06] hover:text-rose-400"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {rightTab === 'tasks' && (
+                    <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-1">
+                      {tasks.length === 0 ? (
+                        <p className="py-6 text-center text-xs text-neutral-500">No tasks yet.</p>
+                      ) : (
+                        tasks.map(t => (
+                          <div
+                            key={t.id}
+                            className="rounded-xl border border-white/[0.07] bg-[#121212] p-2.5 text-xs"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="truncate font-medium text-neutral-200">
+                                {t.title}
+                              </span>
+                              <span className="shrink-0 rounded bg-white/[0.07] px-1.5 py-0.5 text-[10px] uppercase text-neutral-400">
+                                {t.status}
+                              </span>
+                            </div>
+                            {t.result_summary && (
+                              <p className="mt-1 line-clamp-3 text-[11px] text-neutral-400">
+                                {t.result_summary}
+                              </p>
+                            )}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  )}
+                </motion.aside>
+              )}
+            </AnimatePresence>
+          </div>
+        )}
+      </div>
+    </MotionConfig>
+  );
+}
+
+export default App;

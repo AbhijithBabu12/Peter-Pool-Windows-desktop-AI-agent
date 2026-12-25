@@ -1,0 +1,107 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: 'Outfit', system-ui, -apple-system, 'Segoe UI', sans-serif;
+}
+
+:root {
+  color-scheme: dark;
+  font-family: var(--font-sans);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-exit: cubic-bezier(0.25, 0.46, 0.45, 0.94);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background-color: #121212;
+  color: #f0f0f0;
+  font-family: var(--font-sans);
+}
+
+html.transparent-window,
+html.transparent-window body,
+html.transparent-window #root {
+  background: #0b0b0b !important;
+  background-color: #0b0b0b !important;
+}
+
+@keyframes amicro-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.ui-enter {
+  animation: amicro-enter 220ms var(--ease-out) both;
+}
+
+@keyframes pp-shared-reveal {
+  0% {
+    opacity: 0;
+    transform: translateY(4px) scale(0.975);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.pp-morph-expand-hud,
+.pp-morph-expand-console {
+  will-change: opacity, transform;
+  transform-origin: top center;
+  animation: pp-shared-reveal 190ms var(--ease-out) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-enter,
+  .pp-morph-expand-hud,
+  .pp-morph-expand-console,
+  .pp-morph-contract-hud,
+  .pp-morph-contract-pill {
+    animation: fade-only 120ms ease-out both;
+  }
+  @keyframes fade-only {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .btn-interactive {
+    transition: background-color 150ms var(--ease-out),
+      border-color 150ms var(--ease-out),
+      color 150ms var(--ease-out),
+      opacity 150ms var(--ease-out);
+  }
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.26);
+}

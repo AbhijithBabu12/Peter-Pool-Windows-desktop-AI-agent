@@ -1,0 +1,32 @@
+# Secrets & environment config
+.env
+.env.*
+!.env.example
+
+# Local runtime state & SQLite databases
+data/
+workspace/
+*.db
+*.sqlite
+*.log
+
+# Python artifacts & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+env/
+dist/
+build/
+
+# Node / Vite frontend artifacts
+frontend/node_modules/
+frontend/dist/
+
+# OS / Editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

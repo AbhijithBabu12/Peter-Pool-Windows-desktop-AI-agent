@@ -1,0 +1,59 @@
+/*
+From Uiverse.io by catraco - https://uiverse.io/catraco/nice-cougar-15
+MIT License, Copyright (c) catraco, catraco (Catraco), catraco (Catraco)
+*/
+
+.pp-mic-toggle {
+  --pp-mic-color: #a5a5b0;
+  --pp-mic-size: 16px;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--pp-mic-size);
+  height: var(--pp-mic-size);
+  font-size: var(--pp-mic-size);
+  cursor: pointer;
+  user-select: none;
+  fill: var(--pp-mic-color);
+  color: var(--pp-mic-color);
+}
+
+.pp-mic-toggle__slash {
+  position: absolute;
+  animation: pp-mic-keyframes-fill 0.5s;
+}
+
+.pp-mic-toggle__mic {
+  position: absolute;
+  display: none;
+  animation: pp-mic-keyframes-fill 0.5s;
+}
+
+.pp-mic-toggle__input:checked ~ .pp-mic-toggle__slash {
+  display: none;
+}
+
+.pp-mic-toggle__input:checked ~ .pp-mic-toggle__mic {
+  display: block;
+}
+
+.pp-mic-toggle__input {
+  position: absolute;
+  opacity: 0;
+  cursor: pointer;
+  height: 0;
+  width: 0;
+  pointer-events: none;
+}
+
+@keyframes pp-mic-keyframes-fill {
+  0% {
+    transform: rotate(0deg) scale(0);
+    opacity: 0;
+  }
+
+  50% {
+    transform: rotate(-10deg) scale(1.2);
+  }
+}

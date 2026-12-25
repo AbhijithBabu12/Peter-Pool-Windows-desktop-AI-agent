@@ -1,0 +1,730 @@
+"""Pure Win32 per-pixel alpha Dynamic Island pill window for Peter Pool.
+
+Compact flat-black capsule pill + Uiverse catraco Mic toggle (with 0.45s
+keyframes-fill pop/tilt on toggle) + SkyDive-style transparent floating output
+card directly below the pill.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import math
+import textwrap
+import threading
+import time
+from ctypes import wintypes
+from pathlib import Path
+from typing import Callable
+
+from PIL import Image, ImageDraw, ImageFont
+import win32api
+import win32con
+import win32gui
+
+
+AC_SRC_OVER = 0x00
+AC_SRC_ALPHA = 0x01
+ULW_ALPHA = 0x02
+TME_LEAVE = 0x00000002
+WM_MOUSELEAVE = 0x02A3
+HTCAPTION = 2
+
+ROOT_DIR = Path(__file__).resolve().parent
+LOGO_CANDIDATES = (
+    ROOT_DIR / "frontend" / "public" / "logo.png",
+    ROOT_DIR / "assests" / "images (19).jfif",
+    ROOT_DIR / "assests" / "peter_pool.ico",
+)
+
+
+class _BLENDFUNCTION(ctypes.Structure):
+    _fields_ = [
+        ("BlendOp", ctypes.c_ubyte),
+        ("BlendFlags", ctypes.c_ubyte),
+        ("SourceConstantAlpha", ctypes.c_ubyte),
+        ("AlphaFormat", ctypes.c_ubyte),
+    ]
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+def _load_font(size_px: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    candidates = (
+        [r"C:\Windows\Fonts\segoeuib.ttf", r"C:\Windows\Fonts\seguisb.ttf", r"C:\Windows\Fonts\arialbd.ttf"]
+        if bold
+        else [r"C:\Windows\Fonts\seguisb.ttf", r"C:\Windows\Fonts\segoeui.ttf", r"C:\Windows\Fonts\arial.ttf"]
+    )
+    for path in candidates:
+        if Path(path).is_file():
+            try:
+                return ImageFont.truetype(path, size_px)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+def _load_circular_logo(diameter: int) -> Image.Image:
+    for path in LOGO_CANDIDATES:
+        if path.is_file():
+            try:
+                src = Image.open(path).convert("RGBA").resize((diameter, diameter), Image.Resampling.LANCZOS)
+                mask = Image.new("L", (diameter, diameter), 0)
+                ImageDraw.Draw(mask).ellipse((0, 0, diameter - 1, diameter - 1), fill=255)
+                out = Image.new("RGBA", (diameter, diameter), (0, 0, 0, 0))
+                out.paste(src, (0, 0), mask)
+                return out
+            except Exception:
+                pass
+    fallback = Image.new("RGBA", (diameter, diameter), (0, 0, 0, 0))
+    ImageDraw.Draw(fallback).ellipse((0, 0, diameter - 1, diameter - 1), fill=(220, 38, 38, 255))
+    return fallback
+
+
+def _pil_rgba_to_premultiplied_bgra(img: Image.Image) -> bytes:
+    """Convert RGBA Pillow image to top-down premultiplied BGRA bytes for UpdateLayeredWindow."""
+    if img.mode != "RGBA":
+        img = img.convert("RGBA")
+    r, g, b, a = img.split()
+    a_bytes = a.tobytes()
+    r_bytes = r.tobytes()
+    g_bytes = g.tobytes()
+    b_bytes = b.tobytes()
+    buf = bytearray(len(a_bytes) * 4)
+    for i, alpha in enumerate(a_bytes):
+        j = i * 4
+        if alpha == 0:
+            continue
+        if alpha == 255:
+            buf[j] = b_bytes[i]
+            buf[j + 1] = g_bytes[i]
+            buf[j + 2] = r_bytes[i]
+            buf[j + 3] = 255
+        else:
+            buf[j] = (b_bytes[i] * alpha) // 255
+            buf[j + 1] = (g_bytes[i] * alpha) // 255
+            buf[j + 2] = (r_bytes[i] * alpha) // 255
+            buf[j + 3] = alpha
+    return bytes(buf)
+
+
+def _draw_mic_icon(
+    canvas: Image.Image,
+    cx: int,
+    cy: int,
+    size_px: int,
+    color: tuple[int, int, int, int],
+    slashed: bool,
+    scale_mul: float = 1.0,
+    rotate_deg: float = 0.0,
+) -> None:
+    """Draw the Uiverse catraco mic / mic-slash icon with optional keyframes-fill transform."""
+    box = max(8, int(round(size_px * 1.6)))
+    layer = Image.new("RGBA", (box, box), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    mid = box // 2
+    s = size_px * 0.42
+
+    # Microphone capsule body
+    cap_w = max(2, int(round(s * 0.56)))
+    cap_h = max(4, int(round(s * 1.08)))
+    d.rounded_rectangle(
+        (mid - cap_w, mid - cap_h, mid + cap_w, mid + int(round(s * 0.25))),
+        radius=cap_w,
+        fill=color,
+    )
+
+    # Outer U-stand arc + vertical stem + base
+    lw = max(1, int(round(s * 0.24)))
+    arc_r = max(3, int(round(s * 0.96)))
+    d.arc(
+        (mid - arc_r, mid - int(round(s * 0.55)), mid + arc_r, mid + arc_r),
+        start=0,
+        end=180,
+        fill=color,
+        width=lw,
+    )
+    stem_top = mid + arc_r - max(1, lw // 2)
+    stem_bot = mid + int(round(s * 1.32))
+    d.line((mid, stem_top, mid, stem_bot), fill=color, width=lw)
+    base_w = max(3, int(round(s * 0.65)))
+    d.line((mid - base_w, stem_bot, mid + base_w, stem_bot), fill=color, width=lw)
+
+    if slashed:
+        # Clean diagonal slash matching FontAwesome microphone-slash
+        pad = int(round(s * 1.15))
+        d.line((mid - pad, mid - pad, mid + pad, mid + pad), fill=(0, 0, 0, 255), width=lw + 2)
+        d.line((mid - pad, mid - pad, mid + pad, mid + pad), fill=color, width=lw)
+
+    if abs(scale_mul - 1.0) > 0.01 or abs(rotate_deg) > 0.1:
+        nw = max(4, int(round(box * scale_mul)))
+        nh = max(4, int(round(box * scale_mul)))
+        layer = layer.resize((nw, nh), Image.Resampling.LANCZOS)
+        if abs(rotate_deg) > 0.1:
+            layer = layer.rotate(rotate_deg, resample=Image.Resampling.BICUBIC, expand=True)
+
+    lx = cx - layer.width // 2
+    ly = cy - layer.height // 2
+    canvas.alpha_composite(layer, (lx, ly))
+
+
+class NativeDynamicIsland:
+    """Floating Win32 per-pixel alpha Dynamic Island pill + transparent output bubble."""
+
+    LOGICAL_H = 44
+    BUBBLE_MAX_W = 340
+
+    def __init__(
+        self,
+        on_new_chat: Callable[[], None],
+        on_voice: Callable[[], None],
+        on_overlay: Callable[[], None],
+        on_close: Callable[[], None],
+    ) -> None:
+        self.on_new_chat = on_new_chat
+        self.on_voice = on_voice
+        self.on_overlay = on_overlay
+        self.on_close = on_close
+
+        self.hwnd: int = 0
+        self.visible: bool = False
+        self.recording: bool = False
+        self.running_task: bool = False
+        self.status_text: str = ""
+        self._hover_id: str | None = None
+        self._tracking_leave: bool = False
+        self._hit_boxes: dict[str, tuple[int, int, int, int]] = {}
+        self._ready = threading.Event()
+        self._thread: threading.Thread | None = None
+
+        # Short keyframes-fill toggle animation state for Mic button only
+        self._mic_anim_t: float = 1.0
+        self._mic_anim_lock = threading.Lock()
+
+        self._scale = self._detect_scale()
+        self._pos_x: int | None = None
+        self._pos_y: int = int(round(12 * self._scale))
+        self.pw: int = int(round(270 * self._scale))
+        self.ph: int = int(round(self.LOGICAL_H * self._scale))
+        self._pill_w: int = self.pw
+
+    def _detect_scale(self) -> float:
+        try:
+            ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        except Exception:
+            pass
+        try:
+            dpi = ctypes.windll.user32.GetDpiForSystem()
+            return (dpi / 96.0) if dpi else 1.0
+        except Exception:
+            return 1.0
+
+    def _screen_width(self) -> int:
+        try:
+            return int(ctypes.windll.user32.GetSystemMetrics(0))
+        except Exception:
+            return 1920
+
+    def start(self, initially_visible: bool = True) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            if initially_visible:
+                self.show()
+            return
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            args=(initially_visible,),
+            name="peter-pool-island",
+            daemon=True,
+        )
+        self._thread.start()
+        self._ready.wait(timeout=3.0)
+
+    def stop(self) -> None:
+        if self.hwnd:
+            try:
+                win32gui.PostMessage(self.hwnd, win32con.WM_CLOSE, 0, 0)
+            except Exception:
+                pass
+
+    def show(self) -> None:
+        self.visible = True
+        if self.hwnd:
+            try:
+                win32gui.PostMessage(self.hwnd, win32con.WM_USER + 50, 1, 0)
+            except Exception:
+                pass
+
+    def hide(self) -> None:
+        self.visible = False
+        if self.hwnd:
+            try:
+                win32gui.PostMessage(self.hwnd, win32con.WM_USER + 50, 0, 0)
+            except Exception:
+                pass
+
+    def clear_output(self) -> None:
+        self.set_state(status_text="")
+
+    def set_state(
+        self,
+        *,
+        recording: bool | None = None,
+        running: bool | None = None,
+        status_text: str | None = None,
+    ) -> None:
+        changed = False
+        mic_toggled = False
+        if recording is not None and recording != self.recording:
+            self.recording = recording
+            changed = True
+            mic_toggled = True
+        if running is not None and running != self.running_task:
+            self.running_task = running
+            changed = True
+        if status_text is not None and status_text != self.status_text:
+            self.status_text = status_text.strip()
+            changed = True
+
+        if mic_toggled:
+            self._trigger_mic_keyframes()
+        elif changed and self.hwnd:
+            try:
+                win32gui.PostMessage(self.hwnd, win32con.WM_USER + 51, 0, 0)
+            except Exception:
+                pass
+
+    def _trigger_mic_keyframes(self) -> None:
+        """Play the 0.45s Uiverse keyframes-fill bounce (0 -> -10deg 1.2x -> 1.0x) on toggle."""
+        if not self.hwnd:
+            return
+
+        def animate() -> None:
+            steps = (0.25, 0.55, 0.85, 1.0)
+            for t in steps:
+                with self._mic_anim_lock:
+                    self._mic_anim_t = t
+                if self.hwnd:
+                    try:
+                        win32gui.PostMessage(self.hwnd, win32con.WM_USER + 51, 0, 0)
+                    except Exception:
+                        break
+                time.sleep(0.085)
+
+        threading.Thread(target=animate, daemon=True).start()
+
+    def _mic_transform(self) -> tuple[float, float]:
+        with self._mic_anim_lock:
+            t = self._mic_anim_t
+        if t >= 0.99:
+            return 1.0, 0.0
+        # 0 -> 0.5 ramps scale 0..1.2 & tilt -10deg; 0.5 -> 1.0 settles back to 1.0, 0deg
+        if t <= 0.5:
+            p = t / 0.5
+            return max(0.2, 1.2 * p), 10.0 * p
+        p = (t - 0.5) / 0.5
+        return 1.2 - 0.2 * p, 10.0 * (1.0 - p)
+
+    def _render_bitmap(self) -> tuple[bytes, int, int, int, int]:
+        ss = 2
+        s = self._scale * ss
+        pill_h = int(round(self.LOGICAL_H * s))
+        pad_x = int(round(9 * s))
+        logo_d = int(round(28 * s))
+        gap = int(round(6 * s))
+        btn_h = int(round(26 * s))
+        btn_r = btn_h // 2
+        close_d = int(round(22 * s))
+
+        font = _load_font(int(round(11.5 * s)), bold=False)
+        probe_img = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
+        d_probe = ImageDraw.Draw(probe_img)
+
+        pad_btn_x = int(round(11 * s))
+        new_chat_w = (d_probe.textbbox((0, 0), "New Chat", font=font)[2] - d_probe.textbbox((0, 0), "New Chat", font=font)[0]) + pad_btn_x * 2
+        mic_btn_w = int(round(32 * s)) if not self.running_task else int(round(56 * s))
+        overlay_w = (d_probe.textbbox((0, 0), "Overlay", font=font)[2] - d_probe.textbbox((0, 0), "Overlay", font=font)[0]) + pad_btn_x * 2
+
+        # Exact compact pill width — zero leftover gap between Overlay and Close (x)
+        pill_w = (
+            pad_x
+            + logo_d
+            + int(round(7 * s))
+            + new_chat_w
+            + gap
+            + mic_btn_w
+            + gap
+            + overlay_w
+            + int(round(7 * s))
+            + close_d
+            + pad_x
+        )
+
+        # Optional SkyDive-style transparent floating output card below the pill
+        bubble_w = 0
+        bubble_h = 0
+        gap_y = int(round(8 * s))
+        out_font = _load_font(int(round(12 * s)), bold=False)
+        wrapped_lines: list[str] = []
+        if self.status_text:
+            bubble_w = max(pill_w, int(round(self.BUBBLE_MAX_W * s)))
+            max_chars = 42
+            raw_lines: list[str] = []
+            for para in self.status_text.splitlines():
+                raw_lines.extend(textwrap.wrap(para, width=max_chars) or [""])
+            wrapped_lines = raw_lines[:5]
+            if len(raw_lines) > 5 and wrapped_lines:
+                wrapped_lines[-1] = wrapped_lines[-1][: max(0, max_chars - 3)] + "..."
+            line_h = int(round(16.5 * s))
+            bubble_pad_y = int(round(10 * s))
+            bubble_h = bubble_pad_y * 2 + max(1, len(wrapped_lines)) * line_h
+
+        total_w = max(pill_w, bubble_w)
+        total_h = pill_h + ((gap_y + bubble_h) if bubble_h > 0 else 0)
+        pill_x0 = (total_w - pill_w) // 2
+
+        canvas = Image.new("RGBA", (total_w, total_h), (0, 0, 0, 0))
+        d = ImageDraw.Draw(canvas)
+
+        # Flat pure black capsule (zero 3D gloss, crisp hairline edge)
+        d.rounded_rectangle(
+            (pill_x0, 0, pill_x0 + pill_w - 1, pill_h - 1),
+            radius=pill_h // 2,
+            fill=(0, 0, 0, 250),
+            outline=(40, 40, 46, 230),
+            width=max(1, ss),
+        )
+
+        # Circular Peter Pool logo
+        logo_x = pill_x0 + pad_x
+        logo_y = (pill_h - logo_d) // 2
+        canvas.alpha_composite(_load_circular_logo(logo_d), (logo_x, logo_y))
+
+        cursor_x = logo_x + logo_d + int(round(7 * s))
+        btn_y = (pill_h - btn_h) // 2
+        hit_boxes: dict[str, tuple[int, int, int, int]] = {}
+
+        # Button 1: New Chat (flat dark pill)
+        nc_hover = self._hover_id == "new_chat"
+        d.rounded_rectangle(
+            (cursor_x, btn_y, cursor_x + new_chat_w, btn_y + btn_h),
+            radius=btn_r,
+            fill=(30, 30, 35, 255) if nc_hover else (16, 16, 19, 255),
+            outline=(68, 68, 76, 255) if nc_hover else (44, 44, 50, 255),
+            width=max(1, ss),
+        )
+        nb = d.textbbox((0, 0), "New Chat", font=font)
+        d.text(
+            (cursor_x + (new_chat_w - (nb[2] - nb[0])) // 2, btn_y + (btn_h - (nb[3] - nb[1])) // 2 - int(round(1 * s))),
+            "New Chat",
+            font=font,
+            fill=(245, 245, 248, 255),
+        )
+        hit_boxes["new_chat"] = (cursor_x // ss, btn_y // ss, (cursor_x + new_chat_w) // ss, (btn_y + btn_h) // ss)
+        cursor_x += new_chat_w + gap
+
+        # Button 2: Uiverse Mic toggle / Stop button
+        mic_hover = self._hover_id == "voice"
+        is_alert = self.recording or self.running_task
+        d.rounded_rectangle(
+            (cursor_x, btn_y, cursor_x + mic_btn_w, btn_y + btn_h),
+            radius=btn_r,
+            fill=(195, 34, 34, 255) if is_alert else ((30, 30, 35, 255) if mic_hover else (16, 16, 19, 255)),
+            outline=(239, 68, 68, 255) if is_alert else ((68, 68, 76, 255) if mic_hover else (44, 44, 50, 255)),
+            width=max(1, ss),
+        )
+        if self.running_task:
+            sb = d.textbbox((0, 0), "Stop", font=font)
+            d.text(
+                (cursor_x + (mic_btn_w - (sb[2] - sb[0])) // 2, btn_y + (btn_h - (sb[3] - sb[1])) // 2 - int(round(1 * s))),
+                "Stop",
+                font=font,
+                fill=(255, 255, 255, 255),
+            )
+        else:
+            scale_mul, rot_deg = self._mic_transform()
+            mic_col = (255, 255, 255, 255) if (self.recording or mic_hover) else (165, 165, 176, 255)
+            _draw_mic_icon(
+                canvas,
+                cursor_x + mic_btn_w // 2,
+                btn_y + btn_h // 2,
+                int(round(14 * s)),
+                color=mic_col,
+                slashed=self.recording,
+                scale_mul=scale_mul,
+                rotate_deg=rot_deg,
+            )
+            d = ImageDraw.Draw(canvas)
+        hit_boxes["voice"] = (cursor_x // ss, btn_y // ss, (cursor_x + mic_btn_w) // ss, (btn_y + btn_h) // ss)
+        cursor_x += mic_btn_w + gap
+
+        # Button 3: Overlay (flat dark pill)
+        ov_hover = self._hover_id == "overlay"
+        d.rounded_rectangle(
+            (cursor_x, btn_y, cursor_x + overlay_w, btn_y + btn_h),
+            radius=btn_r,
+            fill=(30, 30, 35, 255) if ov_hover else (16, 16, 19, 255),
+            outline=(68, 68, 76, 255) if ov_hover else (44, 44, 50, 255),
+            width=max(1, ss),
+        )
+        ob = d.textbbox((0, 0), "Overlay", font=font)
+        d.text(
+            (cursor_x + (overlay_w - (ob[2] - ob[0])) // 2, btn_y + (btn_h - (ob[3] - ob[1])) // 2 - int(round(1 * s))),
+            "Overlay",
+            font=font,
+            fill=(245, 245, 248, 255),
+        )
+        hit_boxes["overlay"] = (cursor_x // ss, btn_y // ss, (cursor_x + overlay_w) // ss, (btn_y + btn_h) // ss)
+        cursor_x += overlay_w + int(round(7 * s))
+
+        # Compact Close (x) tightly placed right after Overlay
+        close_x = cursor_x
+        close_y = (pill_h - close_d) // 2
+        if self._hover_id == "close":
+            d.ellipse((close_x, close_y, close_x + close_d, close_y + close_d), fill=(36, 36, 40, 255))
+        cx_m = close_x + close_d // 2
+        cy_m = close_y + close_d // 2
+        arm = int(round(3.5 * s))
+        x_col = (245, 245, 248, 255) if self._hover_id == "close" else (155, 155, 165, 240)
+        lw = max(1, int(round(1.4 * s)))
+        d.line((cx_m - arm, cy_m - arm, cx_m + arm, cy_m + arm), fill=x_col, width=lw)
+        d.line((cx_m - arm, cy_m + arm, cx_m + arm, cy_m - arm), fill=x_col, width=lw)
+        hit_boxes["close"] = (close_x // ss, close_y // ss, (close_x + close_d) // ss, (close_y + close_d) // ss)
+
+        # SkyDive-style transparent floating output card directly below the pill
+        if bubble_h > 0:
+            bx0 = (total_w - bubble_w) // 2
+            by0 = pill_h + gap_y
+            bx1 = bx0 + bubble_w - 1
+            by1 = by0 + bubble_h - 1
+            d.rounded_rectangle(
+                (bx0, by0, bx1, by1),
+                radius=int(round(14 * s)),
+                fill=(4, 4, 6, 232),
+                outline=(48, 48, 56, 220),
+                width=max(1, ss),
+            )
+            tx0 = bx0 + int(round(14 * s))
+            ty0 = by0 + int(round(10 * s))
+            line_h = int(round(16.5 * s))
+            for idx, line in enumerate(wrapped_lines):
+                d.text((tx0, ty0 + idx * line_h), line, font=out_font, fill=(240, 240, 245, 255))
+
+            # Subtle dismiss (x) on output bubble
+            dx_c = bx1 - int(round(16 * s))
+            dy_c = by0 + int(round(14 * s))
+            d_arm = int(round(3.2 * s))
+            d_col = (255, 255, 255, 255) if self._hover_id == "dismiss_output" else (140, 140, 150, 220)
+            d.line((dx_c - d_arm, dy_c - d_arm, dx_c + d_arm, dy_c + d_arm), fill=d_col, width=lw)
+            d.line((dx_c - d_arm, dy_c + d_arm, dx_c + d_arm, dy_c - d_arm), fill=d_col, width=lw)
+            d_pad = int(round(10 * s))
+            hit_boxes["dismiss_output"] = (
+                (dx_c - d_pad) // ss,
+                (dy_c - d_pad) // ss,
+                (dx_c + d_pad) // ss,
+                (dy_c + d_pad) // ss,
+            )
+
+        self._hit_boxes = hit_boxes
+        phys_w = total_w // ss
+        phys_h = total_h // ss
+        downsampled = canvas.resize((phys_w, phys_h), Image.Resampling.LANCZOS)
+        return _pil_rgba_to_premultiplied_bgra(downsampled), phys_w, phys_h, pill_w // ss, pill_h // ss
+
+    def _paint(self) -> None:
+        if not self.hwnd:
+            return
+        bgra, new_w, new_h, _pill_w, _pill_h = self._render_bitmap()
+
+        # Keep center aligned if pill expands/shrinks between idle & output bubble
+        if self._pos_x is None:
+            self._pos_x = max(0, (self._screen_width() - new_w) // 2)
+        elif new_w != self.pw:
+            center_x = self._pos_x + self.pw // 2
+            self._pos_x = max(0, center_x - new_w // 2)
+        self.pw, self.ph = new_w, new_h
+
+        bmi = _BITMAPINFOHEADER()
+        bmi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        bmi.biWidth = self.pw
+        bmi.biHeight = -self.ph
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        bmi.biCompression = 0
+
+        screen_dc = ctypes.windll.user32.GetDC(0)
+        mem_dc = ctypes.windll.gdi32.CreateCompatibleDC(screen_dc)
+        bits_ptr = ctypes.c_void_p()
+        dib = ctypes.windll.gdi32.CreateDIBSection(
+            mem_dc, ctypes.byref(bmi), 0, ctypes.byref(bits_ptr), None, 0
+        )
+        old_bmp = ctypes.windll.gdi32.SelectObject(mem_dc, dib)
+        ctypes.memmove(bits_ptr, bgra, len(bgra))
+
+        pt_dst = wintypes.POINT(self._pos_x, self._pos_y)
+        sz = wintypes.SIZE(self.pw, self.ph)
+        pt_src = wintypes.POINT(0, 0)
+        blend = _BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
+
+        ctypes.windll.user32.UpdateLayeredWindow(
+            self.hwnd,
+            screen_dc,
+            ctypes.byref(pt_dst),
+            ctypes.byref(sz),
+            mem_dc,
+            ctypes.byref(pt_src),
+            0,
+            ctypes.byref(blend),
+            ULW_ALPHA,
+        )
+
+        ctypes.windll.gdi32.SelectObject(mem_dc, old_bmp)
+        ctypes.windll.gdi32.DeleteObject(dib)
+        ctypes.windll.gdi32.DeleteDC(mem_dc)
+        ctypes.windll.user32.ReleaseDC(0, screen_dc)
+
+    def _hit_test(self, x: int, y: int) -> str | None:
+        for btn_id, (x0, y0, x1, y1) in self._hit_boxes.items():
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                return btn_id
+        return None
+
+    def _trigger(self, btn_id: str) -> None:
+        if btn_id == "dismiss_output":
+            self.clear_output()
+            return
+        fn_map = {
+            "new_chat": self.on_new_chat,
+            "voice": self.on_voice,
+            "overlay": self.on_overlay,
+            "close": self.on_close,
+        }
+        cb = fn_map.get(btn_id)
+        if cb:
+            threading.Thread(target=cb, daemon=True).start()
+
+    def _run_loop(self, initially_visible: bool) -> None:
+        wc = win32gui.WNDCLASS()
+        hinst = wc.hInstance = win32api.GetModuleHandle(None)
+        wc.lpszClassName = "PeterPoolDynamicIsland"
+        wc.lpfnWndProc = self._wnd_proc
+        wc.hCursor = win32gui.LoadCursor(0, win32con.IDC_ARROW)
+        try:
+            class_atom = win32gui.RegisterClass(wc)
+        except win32gui.error:
+            class_atom = "PeterPoolDynamicIsland"
+
+        ex_style = (
+            win32con.WS_EX_LAYERED
+            | win32con.WS_EX_TOPMOST
+            | win32con.WS_EX_TOOLWINDOW
+        )
+        self.hwnd = win32gui.CreateWindowEx(
+            ex_style,
+            class_atom,
+            "Peter Pool Island",
+            win32con.WS_POPUP,
+            0,
+            self._pos_y,
+            self.pw,
+            self.ph,
+            0,
+            0,
+            hinst,
+            None,
+        )
+        self._paint()
+        if initially_visible:
+            self.visible = True
+            win32gui.SetWindowPos(
+                self.hwnd,
+                win32con.HWND_TOPMOST,
+                self._pos_x or 0,
+                self._pos_y,
+                self.pw,
+                self.ph,
+                win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW,
+            )
+        self._ready.set()
+        win32gui.PumpMessages()
+
+    def _wnd_proc(self, hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+        if msg == win32con.WM_USER + 50:
+            if wparam:
+                self._paint()
+                win32gui.SetWindowPos(
+                    hwnd,
+                    win32con.HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE | win32con.SWP_SHOWWINDOW,
+                )
+            else:
+                win32gui.ShowWindow(hwnd, win32con.SW_HIDE)
+            return 0
+
+        if msg == win32con.WM_USER + 51:
+            self._paint()
+            return 0
+
+        if msg == win32con.WM_MOVE:
+            r = win32gui.GetWindowRect(hwnd)
+            self._pos_x = r[0]
+            self._pos_y = r[1]
+            return 0
+
+        if msg == win32con.WM_MOUSEMOVE:
+            if not self._tracking_leave:
+                tme = (ctypes.c_uint32 * 4)(16, TME_LEAVE, hwnd, 0)
+                ctypes.windll.user32.TrackMouseEvent(ctypes.byref(tme))
+                self._tracking_leave = True
+            lx = ctypes.c_int16(lparam & 0xFFFF).value
+            ly = ctypes.c_int16((lparam >> 16) & 0xFFFF).value
+            hit = self._hit_test(lx, ly)
+            if hit != self._hover_id:
+                self._hover_id = hit
+                self._paint()
+            return 0
+
+        if msg == WM_MOUSELEAVE:
+            self._tracking_leave = False
+            if self._hover_id is not None:
+                self._hover_id = None
+                self._paint()
+            return 0
+
+        if msg == win32con.WM_LBUTTONDOWN:
+            lx = ctypes.c_int16(lparam & 0xFFFF).value
+            ly = ctypes.c_int16((lparam >> 16) & 0xFFFF).value
+            hit = self._hit_test(lx, ly)
+            if hit is not None:
+                self._trigger(hit)
+            else:
+                ctypes.windll.user32.ReleaseCapture()
+                ctypes.windll.user32.SendMessageW(hwnd, win32con.WM_NCLBUTTONDOWN, HTCAPTION, 0)
+            return 0
+
+        if msg == win32con.WM_CLOSE:
+            win32gui.DestroyWindow(hwnd)
+            return 0
+
+        if msg == win32con.WM_DESTROY:
+            self.hwnd = 0
+            win32gui.PostQuitMessage(0)
+            return 0
+
+        return win32gui.DefWindowProc(hwnd, msg, wparam, lparam)
