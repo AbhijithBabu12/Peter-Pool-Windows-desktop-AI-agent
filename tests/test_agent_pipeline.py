@@ -1531,6 +1531,31 @@ def test_alert_hub_whatsapp_gmail_rules_and_fast_paths(isolated_env, monkeypatch
     assert client.get("/alerts").json()["unread_count"] == 0
 
 
+def test_dynamic_island_punch_hole_compact_and_expand():
+    from dynamic_island_win32 import NativeDynamicIsland
+
+    island = NativeDynamicIsland(
+        on_new_chat=lambda: None,
+        on_voice=lambda: None,
+        on_overlay=lambda: None,
+        on_close=lambda: None,
+    )
+    _, pw_full, ph_full, pill_w_full, pill_h_full, _ = island._render_bitmap()
+    assert pill_w_full > pill_h_full
+    assert {"logo", "new_chat", "voice", "overlay", "close"}.issubset(island._hit_boxes.keys())
+
+    island.set_compact(True, animate=False)
+    _, pw_punch, ph_punch, pill_w_punch, pill_h_punch, _ = island._render_bitmap()
+    assert pill_w_punch == pill_h_punch
+    assert pw_punch == ph_punch
+    assert list(island._hit_boxes.keys()) == ["logo"]
+
+    island.set_compact(False, animate=False)
+    _, _, _, pill_w_restored, _, _ = island._render_bitmap()
+    assert pill_w_restored == pill_w_full
+
+
+
 
 
 

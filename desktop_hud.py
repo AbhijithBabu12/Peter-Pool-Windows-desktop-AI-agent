@@ -605,9 +605,10 @@ class HudBridge:
         eff_h = self._hud_content_height if mode == "hud" else 0
         self._last_geom = (mode, False, eff_h)
 
-        if was_hidden and mode == "mini":
+        if (was_hidden or prev == "mini") and mode == "mini":
             self._run_on_ui(lambda: self._apply_geometry_on_ui("mini", False, show_window=False))
             if self._island() is not None:
+                self._island().set_compact(False, animate=not was_hidden)
                 self._island().show()
             return
 
