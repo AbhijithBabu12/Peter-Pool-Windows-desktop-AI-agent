@@ -26,7 +26,7 @@ Most desktop AI assistants either force you to run heavy 7B–14B models directl
 **Peter Pool splits intelligence from execution:**
 - **Zero local GPU required:** Offload LLM inference to an Android phone over Wi-Fi/USB (Termux + `llama.cpp`), use **Groq / Google Gemini** cloud APIs, or optionally run a local model on the same PC (**Ollama / LM Studio**).
 - **Predictable Python execution:** The LLM never executes raw shell/PowerShell commands. Every request is routed through instant deterministic fast-paths (`<5ms`) or validated against **37 allowlisted desktop tools**.
-- **Built for daily Windows workflow:** Always-accessible **Dynamic Island**, **Dark Floating Overlay**, **Full Console**, live streaming voice recognition with silence auto-stop, **WhatsApp & Gmail App Alert Hub**, multi-channel **Reminders**, screen understanding, WhatsApp & Spotify automation, Chrome profile switching, local media playback, and persistent SQLite memory.
+- **Built for daily Windows workflow:** Always-accessible **Dynamic Island & Circular Punch-Hole**, **Dark Floating Overlay**, **Full Console**, live token streaming, **Hands-Free `"Hey Peter"` / `"Hi Peter"` Wake Word**, **Streaming Neural TTS with 10 Voice Personas & Barge-In**, **Primary-Only Gmail & WhatsApp App Alert Hub**, multi-channel **Reminders**, screen understanding, WhatsApp & Spotify automation, Chrome profile switching, local media playback, and persistent SQLite memory.
 
 ---
 
@@ -50,13 +50,13 @@ Measured live in Windows 11 **Task Manager** (Private Working Set):
 
 ## Screenshots
 
-### Pure-Black Dynamic Island
-Compact floating top-center pill (`New Chat`, live animated `Mic` with auto-stop VAD, `Overlay`, close to tray) plus a live transparent output & alert bubble underneath:
+### Pure-Black Dynamic Island & Circular Punch-Hole
+Compact borderless pure-black top-center capsule (`Hey Peter` wake toggle, live animated `Mic` with auto-stop VAD, `Overlay`, close to tray) that shrinks to a circular **Punch-Hole** logo when clicked—with a smooth 33 FPS mint processing arc spinner and a 6-line scrollable transparent output & alert bubble below both modes:
 
 ![Peter Pool Dynamic Island](docs/screenshots/dynamic-island.jpg)
 
 ### Dark Floating Overlay (`Ctrl+Shift+Space`)
-Instant provider & model switcher (**Note 9 / Groq / Gemini**), WebGL `SpecularButton` action control, voice & command bar, speech mute toggle, one-click copy on prompts & replies, and smooth switching between **Island ↔ Overlay ↔ Full UI**:
+Instant provider & model switcher (**Note 9 / Groq / Gemini**), live streamed responses, clean bottom command & voice dock (`Command | Voice | Hey Peter | New Chat | Console`), active voice transcription/execution spinner on `SpecularButton`, selectable neural reply voices, one-click copy on prompts & replies, and glitch-free transitions between **Punch-Hole ↔ Island ↔ Overlay ↔ Full UI**:
 
 ![Peter Pool Floating Overlay](docs/screenshots/floating-overlay.jpg)
 
@@ -79,9 +79,18 @@ Session history sidebar, live multi-agent step stream, **Workspace** drawer (**A
 
 ## New & Core Features
 
-- **WhatsApp & Gmail App Alert Hub:**
+- **Hands-Free Wake Word (`"Hey Peter"` / `"Hi Peter"` / `"Hey Jarvis"`):**
+  - Starts **OFF** by default so the microphone is never held open on launch; toggle anytime from the **Dynamic Island (`• Hey Peter`)**, **Overlay dock**, **Full Console top bar**, or **System Tray** menu.
+  - Combines `openwakeword` ONNX, **Silero VAD** neural speech gating, and adaptive room-noise-calibrated `faster-whisper` (`tiny.en`) without wake-prompt hallucinations, plus `verbose_json` confidence filtering during active transcription.
+- **Natural Neural TTS, 10 Voice Personas & Barge-In:**
+  - Streams **Edge TTS** MP3 audio progressively into PyAV & callback `sounddevice` at your output device's native sample rate/channels (with LRU caching and offline `pyttsx3` fallback).
+  - Switch between **10 Neural Voices** (`Andrew US`, `Oliver British / Jarvis-style`, `Christopher Deep`, `Guy`, `Brian`, `Aria`, `Hollie`, `William`, `Prabhat`, `Neerja`) directly in the Full Console **Top Bar**, **Active Brain** sidebar, or Overlay reply card.
+  - **Voice Barge-In:** Talking while Peter Pool is speaking stops TTS playback within `<40 ms` (after speaker-echo gating) and streams straight into capturing your command.
+- **Live SSE Streaming & Pure UI Morphs:**
+  - Token-by-token LLM streaming (`POST /agent/stream`) updates **Punch-Hole**, **Dynamic Island**, **Overlay**, and **Full Console** in real time with clean Markdown-stripped speech/text output.
+- **WhatsApp & Primary-Only Gmail App Alert Hub:**
   - **WhatsApp Watcher:** Reads WhatsApp Desktop's WebView2 UIA tree non-intrusively (works even when closed to the tray, skips WhatsApp-muted chats and outgoing `"You:"` previews, and tracks clock-timestamp + preview changes) alongside Windows `UserNotificationListener` support.
-  - **Gmail Watcher:** Persistent IMAP SSL connection tracking arrivals strictly by `UID` (every `5s`, catches both unread and fast-read mail without choking on attachments) plus optional Google Gmail OAuth (`gmail.readonly`).
+  - **Gmail Watcher (Primary Only by Default):** Persistent IMAP SSL (`UID` + `X-GM-RAW "in:inbox category:primary"` / `X-GM-LABELS`) and optional Gmail OAuth (`category:primary`) filter out Promotions, Social, Updates, and Forums automatically, with a live **`Primary Only / All Emails`** toggle in **Workspace → Alerts → Watchers**.
   - **VIP, Mute & Keyword Rules:** Built-in priority tagging for OTPs, verification codes, security alerts, and interviews, plus custom `vip`, `mute`, and `keyword` rules via UI or voice (`"mute whatsapp alerts from college group"`).
 - **Reliable Multi-Channel Reminders:**
   - Handles natural phrasing in any word order (`"remind me at 10:10 am about going outside"`, `"remind me in 15 minutes to stretch"`, `"tomorrow morning"`).
@@ -153,9 +162,9 @@ flowchart TD
 ```
 
 ### Tech Stack
-- **Desktop UI:** React 19, TypeScript, Vite, Tailwind CSS, Motion (`motion/react`), React Bits components (`Aurora`, `BlurText`, `SpecularButton`), Uiverse animated mic toggle, Edge **WebView2** (`pywebview` + WinForms), and a native Win32 layered per-pixel alpha **Dynamic Island** (`dynamic_island_win32.py`).
-- **Backend & Orchestration:** **FastAPI** + Uvicorn streaming Server-Sent Events (`POST /agent/stream`) for real-time stage and tool-step updates across `Triage`, `Researcher`, `Planner`, `Writer`, and `Executor`.
-- **Voice Pipeline:** `sounddevice` 16 kHz capture, adaptive RMS **Voice Activity Detection** (auto-stops after ~0.95s of trailing silence), live partial streaming transcription every ~0.85s, **Groq `whisper-large-v3-turbo`** with Chrome-profile & app vocabulary hints, and local `faster-whisper` (`tiny.en` / `int8`) offline fallback.
+- **Desktop UI:** React 19, TypeScript, Vite, Tailwind CSS, Motion (`motion/react`), React Bits components (`Aurora`, `BlurText`, `SpecularButton`), Uiverse animated mic toggle, Edge **WebView2** (`pywebview` + WinForms with exact DPI `WorkingArea` bounds), and a native Win32 layered per-pixel alpha **Dynamic Island & Circular Punch-Hole** (`dynamic_island_win32.py`).
+- **Backend & Orchestration:** **FastAPI** + Uvicorn streaming Server-Sent Events (`POST /agent/stream`) for real-time token, stage, and tool-step updates across `Triage`, `Researcher`, `Planner`, `Writer`, and `Executor`.
+- **Voice Input, Wake Word & Neural TTS:** `sounddevice` 16 kHz capture, adaptive RMS **Voice Activity Detection** (calibrated for noisy laptop mics), `openwakeword` + Silero VAD + `tiny.en` offline wake-word spotter (`WakeWordListener`), **Groq `whisper-large-v3-turbo`** (`verbose_json` hallucination filtering) + local `faster-whisper` fallback, and streaming **Edge TTS** + **PyAV** + `sounddevice` `NeuralSpeaker` (`POST /voice/speak`, `GET /voice/voices`) with instant `<40 ms` barge-in.
 - **Alert Hub & Watchers:** Persistent Gmail IMAP SSL (`imaplib` UID polling + OAuth support), WhatsApp WebView2 UIA scanner + Windows `UserNotificationListener` (`WinToastWatcher`), VIP/Mute/Keyword rules, and live Dynamic Island + Tray + WebView2 banners.
 - **Windows Automation:** Direct Win32 `SendInput`, `UIAutomationCore.dll` via `comtypes` (with WebView2 COM retry resilience), `psutil`, Pillow screen grab, and **Gemini Vision** (`read_screen` / `click_screen_element`) for visual screen understanding.
 - **Persistence & Scheduling:** Zero-server **SQLite** (`data/agent.db`) for multi-turn chat sessions, durable preferences/facts, task execution logs, reminders, alerts, and rules.
@@ -214,20 +223,28 @@ You can switch brains freely inside the UI (**Note 9 / Groq / Gemini**) or run c
 
 2. **Gmail & WhatsApp Alerts (Optional):**
    - **WhatsApp:** Works automatically whenever WhatsApp Desktop is running (turn **Windows Settings → System → Notifications** ON if you want instant alerts while WhatsApp is closed in the tray).
-   - **Gmail:** Add your Gmail address and a 16-character [Google App Password](https://myaccount.google.com/apppasswords) either in **Workspace → Alerts → Watchers** or in `.env`:
+   - **Gmail:** Add your Gmail address and a 16-character [Google App Password](https://myaccount.google.com/apppasswords) either in **Workspace → Alerts → Watchers** or in `.env` (Primary Inbox filtering is enabled by default and can be toggled live in the UI):
      ```env
      GMAIL_EMAIL=you@gmail.com
      GMAIL_APP_PASSWORD=your_16_char_app_password
+     GMAIL_PRIMARY_ONLY=true
      ```
 
-3. **Local Model on the *Same PC* (Optional, 100% Offline):**
+3. **Hands-Free Wake Word & Neural Voice Defaults (Optional):**
+   Wake word starts `false` by default and can be toggled anytime from the UI; you can also customize defaults in `.env`:
+   ```env
+   WAKE_WORD_ENABLED=false
+   TTS_VOICE=en-US-AndrewNeural
+   ```
+
+4. **Local Model on the *Same PC* (Optional, 100% Offline):**
    Run **Ollama**, **LM Studio**, or `llama-server` on your laptop and point `MOBILE_LLM_URL` to localhost:
    ```env
    MOBILE_LLM_URL=http://127.0.0.1:11434/v1
    MOBILE_LLM_MODEL=qwen2.5:3b
    ```
 
-4. **Android Phone Inference Server via Termux (Optional):**
+5. **Android Phone Inference Server via Termux (Optional):**
    On your Android phone in Termux (`llama.cpp`):
    ```bash
    termux-wake-lock
@@ -247,6 +264,7 @@ You can switch brains freely inside the UI (**Note 9 / Groq / Gemini**) or run c
 ```powershell
 python -m pytest -v
 ```
+*(49 automated tests covering agent routing, streaming, reminders, alert hub, Gmail Primary filtering, Dynamic Island / Punch-Hole rendering, wake-word detection, and Neural TTS endpoints.)*
 
 ---
 
