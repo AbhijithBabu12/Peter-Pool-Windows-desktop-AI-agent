@@ -1292,6 +1292,248 @@ def test_open_folder_and_play_local_media_from_videos(isolated_env, monkeypatch)
     assert [r"C:\VLC\vlc.exe", str(other_movie.resolve())] in launched
 
 
+def test_screen_plain_text_top_bar_uia_and_vision_click_grounding(isolated_env, monkeypatch):
+    _, workspace, db_path = isolated_env
+    settings = Settings(DB_PATH=str(db_path), ALLOWED_DIRECTORIES=str(workspace))
+
+    from backend.tools import app_actions, desktop, screen
+
+    cleaned = screen._sanitize_plain_text("**Main Window:**\n* **Top Bar:** `Auctions` button")
+    assert "**" not in cleaned
+    assert "`" not in cleaned
+    assert "Main Window:" in cleaned
+    assert "• Top Bar: Auctions button" in cleaned
+
+    monkeypatch.setattr(screen, "_get_peter_pool_overlay_rects", lambda: [])
+    monkeypatch.setattr(screen, "_get_visible_window_titles", lambda limit=10: ["Brave - Auctions"])
+    monkeypatch.setattr(
+        screen,
+        "read_ui_elements",
+        lambda window_title="", max_items=90: {
+            "window_title": "Brave - Auctions",
+            "window_rect": [0, 0, 1536, 864],
+            "elements": [
+                {"kind": "link", "region": "top-bar", "text": "Open Auctions", "center": [420, 95]},
+                {"kind": "text", "region": "main", "text": "Open Auctions history", "center": [600, 400]},
+            ],
+            "count": 2,
+        },
+    )
+    monkeypatch.setattr(screen, "_capture_screen_jpeg_b64", lambda: ("ZmFrZQ==", 1000, 500))
+    monkeypatch.setattr(
+        screen,
+        "_analyze_screen_with_vision",
+        lambda **kw: (screen._sanitize_plain_text("**Brave** top bar has **Open Auctions**."), "gemini-2.5-flash"),
+    )
+
+    clicks: list[tuple[int, int]] = []
+    monkeypatch.setattr(desktop, "switch_window", lambda title: {"title": title, "focused": True})
+    monkeypatch.setattr(app_actions, "_win32_click", lambda x, y: clicks.append((x, y)))
+
+    client = TestClient(
+        create_app(settings=settings, llm_client=FakeMobileLLM([]), enable_scheduler=False)
+    )
+
+    # 1. 'what is in my screen' matches fast-path and strips Markdown **
+    r1 = client.post("/agent/run", json={"message": "what is in my screen"})
+    assert r1.status_code == 200
+    cid = r1.json()["conversation_id"]
+    assert r1.json()["steps"][0]["tool"] == "read_screen"
+    assert "**" not in r1.json()["reply"]
+
+    # 2. 'click open auctions in top bar' hits the top-bar link directly via UIA
+    r2 = client.post("/agent/run", json={"conversation_id": cid, "message": "click open auctions in top bar"})
+    assert r2.status_code == 200
+    assert r2.json()["steps"][0]["tool"] == "click_screen_element"
+    assert clicks[-1] == (420, 95)
+
+    # 3. Vision coordinate grounding fallback clicks visual buttons missing from UIA
+    monkeypatch.setattr(screen, "_locate_element_via_vision", lambda **kw: (780, 120, "Profile Avatar"))
+    r3 = client.post("/agent/run", json={"conversation_id": cid, "message": "press the profile avatar icon"})
+    assert r3.status_code == 200
+    assert r3.json()["steps"][0]["output"]["method"] == "vision"
+    assert clicks[-1] == (780, 120)
+
+
+def test_reminder_when_first_parsing_and_notifications_feed(isolated_env):
+    _, workspace, db_path = isolated_env
+    settings = Settings(DB_PATH=str(db_path), ALLOWED_DIRECTORIES=str(workspace))
+    app = create_app(settings=settings, llm_client=FakeMobileLLM([]), enable_scheduler=False)
+    client = TestClient(app)
+
+    # Deterministic when-first phrasing ("remind me at 10:10 am about going outside")
+    r_when_first = client.post(
+        "/agent/run",
+        json={"message": "remind me at 10:10 am about going outside"},
+    )
+    assert r_when_first.status_code == 200
+    assert r_when_first.json()["model_used"] == "local · fast-path"
+    assert r_when_first.json()["steps"][0]["tool"] == "create_reminder"
+    assert r_when_first.json()["steps"][0]["output"]["title"] == "going outside"
+
+    # Triggered notifications are exposed via GET /reminders/notifications?since=<seq>
+    past_iso = (datetime.now().astimezone() - timedelta(minutes=2)).isoformat(timespec="seconds")
+    reminders.create_reminder(app.state.db, "Go outside now", past_iso)
+    app.state.scheduler.notifier = lambda title, body: {"delivered": False, "toast_enabled": False, "error": "disabled"}
+
+    due = app.state.scheduler.check_once()
+    assert [d["title"] for d in due] == ["Go outside now"]
+
+    feed = client.get("/reminders/notifications", params={"since": 0}).json()
+    assert feed["latest_seq"] == 1
+    assert len(feed["notifications"]) == 1
+    assert feed["notifications"][0]["title"] == "Go outside now"
+    assert feed["notifications"][0]["seq"] == 1
+
+    # Polling again with since=1 returns empty list
+    feed2 = client.get("/reminders/notifications", params={"since": 1}).json()
+    assert feed2["latest_seq"] == 1
+    assert feed2["notifications"] == []
+
+
+def test_alert_hub_whatsapp_gmail_rules_and_fast_paths(isolated_env, monkeypatch):
+    _, workspace, db_path = isolated_env
+    settings = Settings(DB_PATH=str(db_path), ALLOWED_DIRECTORIES=str(workspace))
+
+    from backend.alerts.gmail_watcher import GmailWatcher, _decode_mime_header
+    from backend.alerts.whatsapp_watcher import WhatsAppWatcher, parse_whatsapp_sidebar_row
+    from backend.alerts.win_toast_watcher import classify_toast_source
+
+    # 1. Toast source classification & WhatsApp sidebar row parsing
+    assert classify_toast_source("WhatsApp", "5319275A.WhatsAppDesktop!App", ["Mom", "Call me"]) == "whatsapp"
+    assert classify_toast_source("Google Chrome", "Chrome", ["Inbox - user@gmail.com - Gmail", "New message"]) == "gmail"
+    assert classify_toast_source("Windows PowerShell", "powershell", ["Desktop Agent Reminder", "Go outside"]) is None
+
+    parsed = parse_whatsapp_sidebar_row("Mom, 2 unread messages, 10:15 AM Call me back")
+    assert parsed is not None
+    assert parsed["unread"] is True
+    assert parsed["sender"].startswith("Mom")
+    assert _decode_mime_header("=?utf-8?q?Security_alert?=") == "Security alert"
+
+    # 2. WhatsAppWatcher detects both explicit unread rows AND WebView2 preview changes (even when tray-hidden), ignoring 'You:' outgoing msgs
+    rows_seq = [
+        ["Arun 09:00 am Old msg", "Home 10:53 am This message was deleted", "Friend2 11:05 am Hi"],
+        [
+            "Arun 09:00 am Old msg",
+            "Home 10:58 am Dinner is ready",
+            "Mom, 1 unread message, 10:58 am Where are you?",
+            "Friend 10:58 am You: On my way",
+            "Friend2 11:06 am Hi",
+        ],
+        [
+            "Arun 09:00 am Old msg",
+            "Home 10:58 am Dinner is ready",
+            "Mom, 1 unread message, 10:58 am Where are you?",
+            "Friend2 Yesterday Hi",
+        ],
+    ]
+    wa = WhatsAppWatcher()
+    wa.app_running = True
+    monkeypatch.setattr(wa, "_scan_sidebar_rows", lambda: rows_seq.pop(0))
+    assert wa.poll() == []  # baseline
+    wa_events = wa.poll()
+    assert len(wa_events) == 3
+    assert {e["sender"] for e in wa_events} == {"Home", "Mom", "Friend2"}
+    assert all(e["source"] == "whatsapp" for e in wa_events)
+    assert wa.poll() == []  # midnight rollover (11:06 am -> Yesterday) produces zero false alerts
+
+    # 3. API: rule engine (mute + vip + keyword), deduplication, watchers config privacy, and notifications feed
+    app = create_app(settings=settings, llm_client=FakeMobileLLM([]), enable_scheduler=False)
+    app.state.alert_hub.notifier = lambda title, msg: {"delivered": True, "toast_enabled": True, "error": ""}
+    client = TestClient(app)
+
+    assert client.post("/alerts/rules", json={"source": "whatsapp", "rule_type": "mute", "pattern": "college group"}).status_code == 200
+    assert client.post("/alerts/rules", json={"source": "gmail", "rule_type": "vip", "pattern": "github"}).status_code == 200
+
+    muted = app.state.alert_hub.ingest_alert("whatsapp", "wa-muted-1", "College Group", "Good morning")
+    assert muted is not None and muted["muted"] is True
+
+    vip = app.state.alert_hub.ingest_alert("gmail", "gm-vip-1", "GitHub", "Security alert")
+    assert vip is not None and vip["priority"] == "high"
+    # Deduplicated external_id returns None
+    assert app.state.alert_hub.ingest_alert("gmail", "gm-vip-1", "GitHub", "Security alert") is None
+
+    feed = client.get("/alerts/notifications", params={"since": 0}).json()
+    assert feed["latest_seq"] == 1
+    assert len(feed["notifications"]) == 1
+    assert feed["notifications"][0]["sender"] == "GitHub"
+
+    # Config endpoint stores Gmail app password safely without returning secret
+    cfg_res = client.post(
+        "/alerts/watchers/config",
+        json={"whatsapp_enabled": True, "gmail_enabled": True, "gmail_email": "me@gmail.com", "gmail_app_password": "abcd efgh ijkl mnop"},
+    )
+    assert cfg_res.status_code == 200
+    gmail_status = cfg_res.json()["gmail"]
+    assert gmail_status["gmail_email"] == "me@gmail.com"
+    assert gmail_status["gmail_password_set"] is True
+    assert "abcd" not in json.dumps(cfg_res.json())
+
+    # GmailWatcher IMAP UID baseline & new arrival capture (catches both read & unread new mails)
+    class _FakeImap:
+        def __init__(self):
+            self.calls = 0
+
+        def noop(self):
+            return ("OK", [b"Nothing"])
+
+        def select(self, _mailbox, readonly=True):
+            return ("OK", [b"2"])
+
+        def uid(self, cmd, _arg, expr):
+            if cmd == "search":
+                self.calls += 1
+                if expr == "ALL":
+                    return ("OK", [b"10 11"])
+                return ("OK", [b"12"])
+            if cmd == "fetch" and "RFC822.SIZE" in expr:
+                return ("OK", [(b"12 (RFC822.SIZE 512)", b"")])
+            if cmd == "fetch" and "BODY.PEEK" in expr:
+                raw = (
+                    b"From: Google <no-reply@accounts.google.com>\r\n"
+                    b"Subject: Your OTP is 492011\r\n"
+                    b"Message-ID: <otp-12@gmail.com>\r\n"
+                    b"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+                    b"Use 492011 to verify."
+                )
+                return ("OK", [(b"12 (BODY[] {120}", raw)])
+            return ("NO", [])
+
+        def logout(self):
+            return ("BYE", [])
+
+    gw = GmailWatcher(settings=settings)
+    gw._ensure_imap = lambda _e, _p: _FakeImap()
+    assert gw.poll("me@gmail.com", "secret") == []  # baseline captures UID 11
+    gm_events = gw.poll("me@gmail.com", "secret")  # next poll captures UID 12
+    assert len(gm_events) == 1
+    assert gm_events[0]["source"] == "gmail"
+    assert "492011" in gm_events[0]["title"]
+
+    # 4. Deterministic controller fast-paths for alerts & rules
+    r_list = client.post("/agent/run", json={"message": "check my alerts"})
+    assert r_list.status_code == 200
+    assert r_list.json()["model_used"] == "local · fast-path"
+    assert "GitHub" in r_list.json()["reply"]
+
+    # Dismissing an alert removes it from active GET /alerts feed
+    vip_id = vip["id"]
+    assert any(a["id"] == vip_id for a in client.get("/alerts").json()["alerts"])
+    assert client.post(f"/alerts/{vip_id}/dismiss").status_code == 200
+    assert not any(a["id"] == vip_id for a in client.get("/alerts").json()["alerts"])
+
+    r_mute = client.post("/agent/run", json={"message": "mute gmail alerts from newsletter"})
+    assert r_mute.status_code == 200
+    assert r_mute.json()["steps"][0]["tool"] == "add_alert_rule"
+
+    r_read = client.post("/agent/run", json={"message": "mark all alerts read"})
+    assert r_read.status_code == 200
+    assert client.get("/alerts").json()["unread_count"] == 0
+
+
+
+
+
 
 
 

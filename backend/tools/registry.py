@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, TYPE_CHECKING
 
+from backend.alerts.hub import AlertHub
 from backend.database.db import Database
 from backend.tools import (
     app_actions,
@@ -16,6 +17,9 @@ from backend.tools import (
     system,
 )
 
+if TYPE_CHECKING:
+    from backend.alerts.manager import AlertManager
+
 
 @dataclass(frozen=True)
 class ToolSpec:
@@ -28,8 +32,10 @@ class ToolSpec:
 class ToolRegistry:
     """Explicit registry of validated desktop tools exposed to the agent."""
 
-    def __init__(self, db: Database) -> None:
+    def __init__(self, db: Database, alert_manager: AlertManager | None = None) -> None:
         self.db = db
+        self.alert_manager = alert_manager
+        self._fallback_hub: AlertHub | None = None
         self._tools: dict[str, ToolSpec] = {
             "get_current_time": ToolSpec(
                 name="get_current_time",
@@ -236,7 +242,70 @@ class ToolRegistry:
                 description="Cancel a pending reminder by ID.",
                 handler=lambda reminder_id: reminders.cancel_reminder(self.db, int(reminder_id)),
             ),
+            "list_alerts": ToolSpec(
+                name="list_alerts",
+                signature="list_alerts(source?: str, status?: str)",
+                description="List incoming WhatsApp or Gmail alerts (source: all|whatsapp|gmail, status: unread|read|all).",
+                handler=self._tool_list_alerts,
+            ),
+            "check_alerts_now": ToolSpec(
+                name="check_alerts_now",
+                signature="check_alerts_now(source?: str)",
+                description="Poll WhatsApp & Gmail watchers right now for new alerts.",
+                handler=self._tool_check_alerts_now,
+            ),
+            "add_alert_rule": ToolSpec(
+                name="add_alert_rule",
+                signature="add_alert_rule(source: str, rule_type: str, pattern: str)",
+                description="Add VIP, mute, or keyword filter rule for alerts (source: all|whatsapp|gmail, rule_type: vip|mute|keyword).",
+                handler=self._tool_add_alert_rule,
+            ),
+            "mark_alerts_read": ToolSpec(
+                name="mark_alerts_read",
+                signature="mark_alerts_read(source?: str)",
+                description="Mark unread WhatsApp or Gmail alerts as read.",
+                handler=self._tool_mark_alerts_read,
+            ),
         }
+
+    def _hub(self) -> AlertHub:
+        if self.alert_manager is not None:
+            return self.alert_manager.hub
+        if self._fallback_hub is None:
+            self._fallback_hub = AlertHub(self.db)
+        return self._fallback_hub
+
+    def _tool_list_alerts(self, source: str | None = None, status: str | None = "unread") -> dict[str, Any]:
+        hub = self._hub()
+        items = hub.list_alerts(source=source, status=status, limit=12)
+        return {
+            "source": source or "all",
+            "status": status or "all",
+            "unread_count": hub.unread_count(),
+            "alerts": items,
+        }
+
+    def _tool_check_alerts_now(self, source: str | None = None) -> dict[str, Any]:
+        if self.alert_manager is not None:
+            new_items = self.alert_manager.check_once(force=True)
+        else:
+            new_items = []
+        hub = self._hub()
+        unread = hub.list_alerts(source=source, status="unread", limit=10)
+        return {
+            "new_count": len(new_items),
+            "new_alerts": new_items,
+            "unread_count": hub.unread_count(),
+            "alerts": unread,
+        }
+
+    def _tool_add_alert_rule(self, source: str, rule_type: str, pattern: str) -> dict[str, Any]:
+        rule = self._hub().add_rule(source=source, rule_type=rule_type, pattern=pattern)
+        return {"rule": rule}
+
+    def _tool_mark_alerts_read(self, source: str | None = None) -> dict[str, Any]:
+        updated = self._hub().mark_all_read(source=source)
+        return {"marked_read": updated, "source": source or "all"}
 
     def has_tool(self, name: str) -> bool:
         return name in self._tools

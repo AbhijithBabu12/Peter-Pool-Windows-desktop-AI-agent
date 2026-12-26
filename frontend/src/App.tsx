@@ -11,6 +11,8 @@ import {
   Copy,
   LayoutGrid,
   Loader2,
+  Mail,
+  MessageCircle,
   MessageSquarePlus,
   Minus,
   PanelRight,
@@ -33,6 +35,9 @@ import {
 import {
   api,
   type AgentRunResponse,
+  type AlertRule,
+  type AlertWatcherStatus,
+  type AppAlert,
   type ConversationMessage,
   type ConversationSummary,
   type HealthResponse,
@@ -40,6 +45,7 @@ import {
   type MemoryItem,
   type ModelConfigStatus,
   type ReminderItem,
+  type ReminderNotification,
   type StepResult,
   type TaskItem,
 } from './api';
@@ -59,7 +65,7 @@ interface UiMessage {
   error?: boolean;
 }
 
-type RightTab = 'reminders' | 'memories' | 'tasks';
+type RightTab = 'alerts' | 'reminders' | 'memories' | 'tasks';
 type ViewMode = 'console' | 'hud' | 'mini';
 type ProviderChoice = 'local' | 'groq' | 'gemini';
 
@@ -458,8 +464,24 @@ export function App() {
   const [liveStage, setLiveStage] = useState<{ agent: string; message: string } | null>(null);
   const [liveSteps, setLiveSteps] = useState<StepResult[]>([]);
 
-  const [rightTab, setRightTab] = useState<RightTab>('reminders');
+  const [rightTab, setRightTab] = useState<RightTab>('alerts');
   const [reminders, setReminders] = useState<ReminderItem[]>([]);
+  const [activeReminderAlerts, setActiveReminderAlerts] = useState<ReminderNotification[]>([]);
+  const lastReminderSeqRef = useRef<number>(0);
+  const [alerts, setAlerts] = useState<AppAlert[]>([]);
+  const [unreadAlertCount, setUnreadAlertCount] = useState<number>(0);
+  const [activeAppAlerts, setActiveAppAlerts] = useState<AppAlert[]>([]);
+  const lastAppAlertSeqRef = useRef<number>(0);
+  const [alertRules, setAlertRules] = useState<AlertRule[]>([]);
+  const [watcherStatus, setWatcherStatus] = useState<AlertWatcherStatus | null>(null);
+  const [alertFilter, setAlertFilter] = useState<'all' | 'whatsapp' | 'gmail'>('all');
+  const [gmailEmailDraft, setGmailEmailDraft] = useState('');
+  const [gmailPasswordDraft, setGmailPasswordDraft] = useState('');
+  const [savingWatchers, setSavingWatchers] = useState(false);
+  const [checkingAlerts, setCheckingAlerts] = useState(false);
+  const [ruleSource, setRuleSource] = useState<'all' | 'whatsapp' | 'gmail'>('all');
+  const [ruleType, setRuleType] = useState<'vip' | 'mute' | 'keyword'>('vip');
+  const [rulePattern, setRulePattern] = useState('');
   const [memories, setMemories] = useState<MemoryItem[]>([]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
 
@@ -547,20 +569,30 @@ export function App() {
 
   const refreshSidebarData = useCallback(async () => {
     try {
-      const [convRes, remRes, memRes, taskRes] = await Promise.all([
+      const [convRes, remRes, memRes, taskRes, alertRes, ruleRes, watcherRes] = await Promise.all([
         api.listConversations(),
         api.listReminders(),
         api.listMemories(),
         api.listTasks(),
+        api.listAlerts(alertFilter, 'active'),
+        api.listAlertRules(),
+        api.getAlertWatchers(),
       ]);
       setConversations(convRes.conversations);
       setReminders(remRes.reminders);
       setMemories(memRes.memories);
       setTasks(taskRes.tasks);
+      setAlerts(alertRes.alerts);
+      setUnreadAlertCount(alertRes.unread_count);
+      setAlertRules(ruleRes.rules);
+      setWatcherStatus(watcherRes);
+      if (watcherRes.gmail.gmail_email && !gmailEmailDraft) {
+        setGmailEmailDraft(watcherRes.gmail.gmail_email);
+      }
     } catch {
       // ignore offline
     }
-  }, []);
+  }, [alertFilter, gmailEmailDraft]);
 
   const checkConnectivity = useCallback(async () => {
     setCheckingPhone(true);
@@ -592,6 +624,52 @@ export function App() {
     }
   }, []);
 
+  const dismissReminderAlert = useCallback((seq: number) => {
+    setActiveReminderAlerts(prev => prev.filter(a => a.seq !== seq));
+  }, []);
+
+  const pushReminderAlerts = useCallback(
+    (items: ReminderNotification[], playWebAudio = false) => {
+      if (!items.length) return;
+      setActiveReminderAlerts(prev => {
+        const seen = new Set(prev.map(p => p.seq));
+        const next = [...prev];
+        for (const item of items) {
+          if (!seen.has(item.seq)) {
+            seen.add(item.seq);
+            next.push(item);
+          }
+        }
+        return next.slice(-4);
+      });
+      void refreshSidebarData();
+      if (playWebAudio && typeof window !== 'undefined' && 'AudioContext' in window) {
+        try {
+          const ctx = new window.AudioContext();
+          const now = ctx.currentTime;
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(660, now);
+          osc.frequency.setValueAtTime(880, now + 0.11);
+          gain.gain.setValueAtTime(0.08, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(now);
+          osc.stop(now + 0.35);
+        } catch {
+          // ignore autoplay restriction
+        }
+      }
+      if (voiceOutput) {
+        const latest = items[items.length - 1];
+        if (latest?.title) speakText(`Reminder: ${latest.title}`, `rem-${latest.seq}`);
+      }
+    },
+    [refreshSidebarData, speakText, voiceOutput],
+  );
+
   useEffect(() => {
     void checkConnectivity();
     void refreshSidebarData();
@@ -600,6 +678,85 @@ export function App() {
     }, 15000);
     return () => window.clearInterval(timer);
   }, [checkConnectivity, refreshSidebarData]);
+
+  const dismissAppAlertBanner = useCallback((id: number) => {
+    setActiveAppAlerts(prev => prev.filter(a => a.id !== id));
+    void api.markAlertRead(id).then(() => void refreshSidebarData()).catch(() => {});
+  }, [refreshSidebarData]);
+
+  const pushAppAlerts = useCallback(
+    (items: AppAlert[], playWebAudio = false) => {
+      if (!items.length) return;
+      setActiveAppAlerts(prev => {
+        const seen = new Set(prev.map(p => p.id));
+        const next = [...prev];
+        for (const item of items) {
+          if (!seen.has(item.id)) {
+            seen.add(item.id);
+            next.push(item);
+          }
+        }
+        return next.slice(-4);
+      });
+      void refreshSidebarData();
+      if (playWebAudio && typeof window !== 'undefined' && 'AudioContext' in window) {
+        try {
+          const ctx = new window.AudioContext();
+          const now = ctx.currentTime;
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(587.33, now);
+          osc.frequency.setValueAtTime(880, now + 0.09);
+          gain.gain.setValueAtTime(0.07, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.32);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(now);
+          osc.stop(now + 0.32);
+        } catch {
+          // ignore autoplay restriction
+        }
+      }
+      if (voiceOutput) {
+        const latest = items[items.length - 1];
+        if (latest) {
+          const srcLabel = latest.source === 'whatsapp' ? 'WhatsApp' : latest.source;
+          speakText(`New ${srcLabel} from ${latest.sender || srcLabel}: ${latest.title}`, `alert-${latest.id}`);
+        }
+      }
+    },
+    [refreshSidebarData, speakText, voiceOutput],
+  );
+
+  // Poll due reminder & app alerts in browser mode (native WebView2 receives instant push via bridge too)
+  useEffect(() => {
+    const poll = async () => {
+      try {
+        const [remRes, alertRes] = await Promise.all([
+          api.listDueNotifications(lastReminderSeqRef.current),
+          api.listAlertNotifications(lastAppAlertSeqRef.current),
+        ]);
+        if (remRes.latest_seq > lastReminderSeqRef.current) {
+          lastReminderSeqRef.current = remRes.latest_seq;
+        }
+        if (remRes.notifications.length > 0) {
+          pushReminderAlerts(remRes.notifications, !getBridge());
+        }
+        if (alertRes.latest_seq > lastAppAlertSeqRef.current) {
+          lastAppAlertSeqRef.current = alertRes.latest_seq;
+        }
+        if (alertRes.notifications.length > 0) {
+          pushAppAlerts(alertRes.notifications, !getBridge());
+        }
+      } catch {
+        // ignore offline
+      }
+    };
+    void poll();
+    const id = window.setInterval(() => void poll(), 4000);
+    return () => window.clearInterval(id);
+  }, [pushAppAlerts, pushReminderAlerts]);
 
   useEffect(() => {
     feedBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -635,7 +792,7 @@ export function App() {
     const ro = new ResizeObserver(() => pushHeight());
     ro.observe(el);
     return () => ro.disconnect();
-  }, [transparentMode, viewMode, running, latestAssistantMsg, voiceError]);
+  }, [transparentMode, viewMode, running, latestAssistantMsg, voiceError, activeReminderAlerts.length, activeAppAlerts.length]);
 
   // Listen for native desktop_hud hooks (mode changes from tray/hotkey & native voice transcripts)
   useEffect(() => {
@@ -646,6 +803,8 @@ export function App() {
       __peterPoolVoiceTranscript?: (text: string) => void;
       __peterPoolVoicePartial?: (text: string) => void;
       __peterPoolVoiceState?: (active: boolean, err?: string) => void;
+      __peterPoolReminderTriggered?: (item: ReminderNotification) => void;
+      __peterPoolAlertTriggered?: (item: AppAlert) => void;
     };
     win.__peterPoolSetMode = (mode: ViewMode) => {
       if (mode === viewMode) {
@@ -681,12 +840,31 @@ export function App() {
       setListening(active);
       if (err) setVoiceError(err);
     };
+    win.__peterPoolReminderTriggered = (item: ReminderNotification) => {
+      if (item && typeof item.seq === 'number') {
+        if (item.seq > lastReminderSeqRef.current) {
+          lastReminderSeqRef.current = item.seq;
+        }
+        pushReminderAlerts([item], false);
+      }
+    };
+    win.__peterPoolAlertTriggered = (item: AppAlert) => {
+      if (item && typeof item.seq === 'number') {
+        if (item.seq > lastAppAlertSeqRef.current) {
+          lastAppAlertSeqRef.current = item.seq;
+        }
+        pushAppAlerts([item], false);
+      }
+    };
     return () => {
       delete win.__peterPoolSetMode;
       delete win.__peterPoolNewChat;
       delete win.__peterPoolLoadConv;
       delete win.__peterPoolVoiceTranscript;
+      delete win.__peterPoolVoicePartial;
       delete win.__peterPoolVoiceState;
+      delete win.__peterPoolReminderTriggered;
+      delete win.__peterPoolAlertTriggered;
     };
   });
 
@@ -985,6 +1163,98 @@ export function App() {
     }
   };
 
+  const handleToggleWatcher = async (field: 'whatsapp_enabled' | 'gmail_enabled', nextVal: boolean) => {
+    setSavingWatchers(true);
+    setPanelError(null);
+    try {
+      const updated = await api.updateAlertWatchers({ [field]: nextVal });
+      setWatcherStatus(updated);
+    } catch (err) {
+      setPanelError(err instanceof Error ? err.message : 'Failed to update watcher');
+    } finally {
+      setSavingWatchers(false);
+    }
+  };
+
+  const handleSaveGmailConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!gmailEmailDraft.trim()) return;
+    setSavingWatchers(true);
+    setPanelError(null);
+    try {
+      const payload: {
+        gmail_enabled: boolean;
+        gmail_email: string;
+        gmail_app_password?: string;
+      } = {
+        gmail_enabled: true,
+        gmail_email: gmailEmailDraft.trim(),
+      };
+      if (gmailPasswordDraft.trim()) {
+        payload.gmail_app_password = gmailPasswordDraft.trim();
+      }
+      const updated = await api.updateAlertWatchers(payload);
+      setWatcherStatus(updated);
+      setGmailPasswordDraft('');
+      await api.checkAlertsNow();
+      void refreshSidebarData();
+    } catch (err) {
+      setPanelError(err instanceof Error ? err.message : 'Failed to save Gmail config');
+    } finally {
+      setSavingWatchers(false);
+    }
+  };
+
+  const handleCheckAlertsNow = async () => {
+    setCheckingAlerts(true);
+    setPanelError(null);
+    try {
+      const res = await api.checkAlertsNow();
+      setWatcherStatus(res.status);
+      void refreshSidebarData();
+    } catch (err) {
+      setPanelError(err instanceof Error ? err.message : 'Failed to check alerts');
+    } finally {
+      setCheckingAlerts(false);
+    }
+  };
+
+  const handleAddAlertRule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rulePattern.trim()) return;
+    setPanelError(null);
+    try {
+      await api.addAlertRule(ruleSource, ruleType, rulePattern.trim());
+      setRulePattern('');
+      void refreshSidebarData();
+    } catch (err) {
+      setPanelError(err instanceof Error ? err.message : 'Failed to add rule');
+    }
+  };
+
+  const openAlertSourceApp = (source: string) => {
+    const cmd = source === 'whatsapp' ? 'open whatsapp' : 'open mail.google.com';
+    void handleSend(cmd);
+  };
+
+  const handleDismissAlert = async (id: number) => {
+    setAlerts(prev => {
+      const target = prev.find(a => a.id === id);
+      if (target?.status === 'unread') {
+        setUnreadAlertCount(c => Math.max(0, c - 1));
+      }
+      return prev.filter(a => a.id !== id);
+    });
+    setActiveAppAlerts(prev => prev.filter(a => a.id !== id));
+    try {
+      const res = await api.dismissAlert(id);
+      setUnreadAlertCount(res.unread_count);
+    } catch (err) {
+      setPanelError(err instanceof Error ? err.message : 'Failed to remove notification');
+      void refreshSidebarData();
+    }
+  };
+
   const activeProvider: ProviderChoice =
     modelConfig?.provider === 'groq' || modelConfig?.provider === 'gemini'
       ? modelConfig.provider
@@ -1244,6 +1514,69 @@ export function App() {
               </div>
 
               {/* Hero Action SpecularButton Pill (static CSS rim, 0 lag) + Prompt Input */}
+              {(activeReminderAlerts.length > 0 || activeAppAlerts.length > 0) && (
+                <div className="space-y-1.5 border-b border-emerald-500/20 bg-emerald-950/30 px-4 py-2">
+                  {activeReminderAlerts.map(alert => (
+                    <div
+                      key={`hud-rem-${alert.seq}`}
+                      className="flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        <Bell className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                        <span className="font-semibold text-emerald-300">Reminder:</span>
+                        <span className="truncate text-white">{alert.title}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => dismissReminderAlert(alert.seq)}
+                        className="btn-interactive shrink-0 rounded-full border border-white/15 px-2 py-0.5 text-[10px] text-neutral-300 hover:bg-white/10 hover:text-white"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  ))}
+                  {activeAppAlerts.map(alert => (
+                    <div
+                      key={`hud-alert-${alert.id}`}
+                      className="flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        {alert.source === 'whatsapp' ? (
+                          <MessageCircle className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                        ) : (
+                          <Mail className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                        )}
+                        <span className="shrink-0 font-semibold capitalize text-neutral-200">
+                          {alert.source}:
+                        </span>
+                        <span className="truncate text-white">
+                          {alert.sender ? `${alert.sender} — ${alert.title}` : alert.title}
+                        </span>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            openAlertSourceApp(alert.source);
+                            dismissAppAlertBanner(alert.id);
+                          }}
+                          className="btn-interactive rounded-full border border-white/15 px-2 py-0.5 text-[10px] text-neutral-200 hover:bg-white/10"
+                        >
+                          Open
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => dismissAppAlertBanner(alert.id)}
+                          className="btn-interactive rounded-full border border-white/15 px-2 py-0.5 text-[10px] text-neutral-300 hover:bg-white/10 hover:text-white"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               <div className="px-5 pb-3 pt-3">
                 <div className="mb-2.5 flex items-center justify-center">
                   <SpecularButton
@@ -1648,7 +1981,7 @@ export function App() {
                     <PanelRight className="h-3.5 w-3.5" />
                     <span className="hidden sm:inline">Workspace</span>
                     <span className="rounded-full bg-white/10 px-1.5 text-[10px]">
-                      {pendingRemindersCount + memories.length}
+                      {unreadAlertCount + pendingRemindersCount + memories.length}
                     </span>
                   </button>
 
@@ -1677,6 +2010,72 @@ export function App() {
               </header>
 
               {/* Endpoint / API Key Popover */}
+              {(activeReminderAlerts.length > 0 || activeAppAlerts.length > 0) && (
+                <div className="shrink-0 space-y-1.5 border-b border-emerald-500/20 bg-emerald-950/30 px-5 py-2.5">
+                  {activeReminderAlerts.map(alert => (
+                    <div
+                      key={`console-rem-${alert.seq}`}
+                      className="mx-auto flex max-w-3xl items-center justify-between gap-3 text-xs"
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        <Bell className="h-4 w-4 shrink-0 text-emerald-400" />
+                        <span className="font-semibold text-emerald-300">Reminder:</span>
+                        <span className="truncate font-medium text-white">{alert.title}</span>
+                        <span className="hidden text-[11px] text-neutral-400 sm:inline">
+                          ({formatTimeShort(alert.remind_at)})
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => dismissReminderAlert(alert.seq)}
+                        className="btn-interactive shrink-0 rounded-full border border-white/15 px-2.5 py-0.5 text-[11px] text-neutral-300 hover:bg-white/10 hover:text-white"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  ))}
+                  {activeAppAlerts.map(alert => (
+                    <div
+                      key={`console-alert-${alert.id}`}
+                      className="mx-auto flex max-w-3xl items-center justify-between gap-3 text-xs"
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        {alert.source === 'whatsapp' ? (
+                          <MessageCircle className="h-4 w-4 shrink-0 text-emerald-400" />
+                        ) : (
+                          <Mail className="h-4 w-4 shrink-0 text-sky-400" />
+                        )}
+                        <span className="shrink-0 font-semibold capitalize text-neutral-200">
+                          {alert.source}:
+                        </span>
+                        <span className="truncate font-medium text-white">
+                          {alert.sender ? `${alert.sender} — ${alert.title}` : alert.title}
+                        </span>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            openAlertSourceApp(alert.source);
+                            dismissAppAlertBanner(alert.id);
+                          }}
+                          className="btn-interactive rounded-full border border-white/15 px-2.5 py-0.5 text-[11px] text-neutral-200 hover:bg-white/10"
+                        >
+                          Open
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => dismissAppAlertBanner(alert.id)}
+                          className="btn-interactive rounded-full border border-white/15 px-2.5 py-0.5 text-[11px] text-neutral-300 hover:bg-white/10 hover:text-white"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               <AnimatePresence>
                 {editingPhoneUrl && (
                   <motion.form
@@ -1963,10 +2362,24 @@ export function App() {
                     </button>
                   </div>
 
-                  <div className="mb-3 grid grid-cols-3 gap-1 rounded-full border border-white/5 bg-[#121212] p-1 text-[11px]">
+                  <div className="mb-3 grid grid-cols-4 gap-1 rounded-full border border-white/5 bg-[#121212] p-1 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setRightTab('alerts')}
+                      title="WhatsApp & Gmail Alerts"
+                      className={`btn-interactive flex items-center justify-center gap-1 rounded-full py-1.5 font-medium ${
+                        rightTab === 'alerts'
+                          ? 'bg-[#2a2a2a] text-white'
+                          : 'text-[#767676] hover:text-white'
+                      }`}
+                    >
+                      <MessageCircle className="h-3 w-3" />
+                      <span>{unreadAlertCount}</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => setRightTab('reminders')}
+                      title="Reminders"
                       className={`btn-interactive flex items-center justify-center gap-1 rounded-full py-1.5 font-medium ${
                         rightTab === 'reminders'
                           ? 'bg-[#2a2a2a] text-white'
@@ -1979,6 +2392,7 @@ export function App() {
                     <button
                       type="button"
                       onClick={() => setRightTab('memories')}
+                      title="Memories"
                       className={`btn-interactive flex items-center justify-center gap-1 rounded-full py-1.5 font-medium ${
                         rightTab === 'memories'
                           ? 'bg-[#2a2a2a] text-white'
@@ -1991,6 +2405,7 @@ export function App() {
                     <button
                       type="button"
                       onClick={() => setRightTab('tasks')}
+                      title="Tasks"
                       className={`btn-interactive flex items-center justify-center gap-1 rounded-full py-1.5 font-medium ${
                         rightTab === 'tasks'
                           ? 'bg-[#2a2a2a] text-white'
@@ -2005,6 +2420,306 @@ export function App() {
                   {panelError && (
                     <div className="mb-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
                       {panelError}
+                    </div>
+                  )}
+
+                  {rightTab === 'alerts' && (
+                    <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pr-1">
+                      {/* Source filter + actions */}
+                      <div className="flex items-center justify-between gap-1.5">
+                        <div className="flex gap-1 rounded-full border border-white/[0.06] bg-[#121212] p-0.5 text-[10px]">
+                          {(['all', 'whatsapp', 'gmail'] as const).map(src => (
+                            <button
+                              key={src}
+                              type="button"
+                              onClick={() => setAlertFilter(src)}
+                              className={`rounded-full px-2 py-1 capitalize ${
+                                alertFilter === src
+                                  ? 'bg-[#2a2a2a] text-white'
+                                  : 'text-neutral-400 hover:text-white'
+                              }`}
+                            >
+                              {src}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => void handleCheckAlertsNow()}
+                            disabled={checkingAlerts}
+                            title="Check WhatsApp & Gmail now"
+                            className="btn-interactive rounded-lg border border-white/[0.08] bg-[#121212] px-2 py-1 text-[10px] text-neutral-300 hover:text-white disabled:opacity-50"
+                          >
+                            {checkingAlerts ? '...' : 'Check'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void api.markAllAlertsRead(alertFilter).then(() => void refreshSidebarData())
+                            }
+                            title="Mark all read"
+                            className="btn-interactive rounded-lg border border-white/[0.08] bg-[#121212] px-2 py-1 text-[10px] text-neutral-300 hover:text-white"
+                          >
+                            Read All
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Incoming Alerts List */}
+                      <div className="space-y-2">
+                        {alerts.length === 0 ? (
+                          <p className="rounded-xl border border-white/[0.06] bg-[#121212] py-4 text-center text-xs text-neutral-500">
+                            No alerts yet. Keep WhatsApp open or connect Gmail below.
+                          </p>
+                        ) : (
+                          alerts.slice(0, 12).map(a => (
+                            <div
+                              key={a.id}
+                              className={`rounded-xl border p-2.5 text-xs ${
+                                a.status === 'unread'
+                                  ? 'border-emerald-500/30 bg-[#121212]'
+                                  : 'border-white/[0.06] bg-[#121212]/60 opacity-75'
+                              }`}
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="flex min-w-0 items-center gap-1.5">
+                                  {a.source === 'whatsapp' ? (
+                                    <MessageCircle className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                                  ) : (
+                                    <Mail className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                                  )}
+                                  <span className="truncate font-semibold text-white">
+                                    {a.sender || a.source}
+                                  </span>
+                                  {a.priority === 'high' && (
+                                    <span className="rounded bg-amber-500/20 px-1 text-[9px] font-semibold uppercase text-amber-300">
+                                      VIP
+                                    </span>
+                                  )}
+                                </div>
+                                <button
+                                  type="button"
+                                  title="Remove notification"
+                                  onClick={() => void handleDismissAlert(a.id)}
+                                  className="rounded p-1 text-neutral-400 hover:bg-white/10 hover:text-white"
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                              <p className="mt-1 text-neutral-200">{a.title}</p>
+                              {a.body && a.body !== a.title && (
+                                <p className="mt-0.5 line-clamp-2 text-[11px] text-neutral-400">
+                                  {a.body}
+                                </p>
+                              )}
+                              <div className="mt-1.5 flex items-center justify-between text-[10px] text-neutral-500">
+                                <span>{formatTimeShort(a.triggered_at)}</span>
+                                <div className="flex gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => openAlertSourceApp(a.source)}
+                                    className="text-neutral-300 hover:text-white"
+                                  >
+                                    Open
+                                  </button>
+                                  {a.status === 'unread' && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void api.markAlertRead(a.id).then(() => void refreshSidebarData())
+                                      }
+                                      className="text-emerald-400 hover:text-emerald-300"
+                                    >
+                                      Mark read
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          ))
+                        )}
+                      </div>
+
+                      {/* Watchers Setup Card */}
+                      <div className="space-y-2 rounded-xl border border-white/[0.07] bg-[#121212] p-2.5 text-xs">
+                        <div className="flex items-center justify-between">
+                          <span className="font-semibold text-neutral-200">Watchers</span>
+                          <div className="flex gap-1">
+                            <button
+                              type="button"
+                              onClick={() => void api.sendTestAlert('whatsapp').then(() => void refreshSidebarData())}
+                              className="rounded border border-white/[0.08] px-1.5 py-0.5 text-[10px] text-neutral-400 hover:text-white"
+                            >
+                              Test WA
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void api.sendTestAlert('gmail').then(() => void refreshSidebarData())}
+                              className="rounded border border-white/[0.08] px-1.5 py-0.5 text-[10px] text-neutral-400 hover:text-white"
+                            >
+                              Test Mail
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-neutral-300">
+                            WhatsApp (
+                            {watcherStatus?.whatsapp.app_visible
+                              ? 'Window Open'
+                              : watcherStatus?.whatsapp.app_running
+                                ? 'In Tray'
+                                : 'Waiting'}
+                            )
+                          </span>
+                          <button
+                            type="button"
+                            disabled={savingWatchers}
+                            onClick={() =>
+                              void handleToggleWatcher(
+                                'whatsapp_enabled',
+                                !(watcherStatus?.whatsapp.enabled ?? true),
+                              )
+                            }
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                              watcherStatus?.whatsapp.enabled
+                                ? 'bg-emerald-500/20 text-emerald-300'
+                                : 'bg-white/10 text-neutral-400'
+                            }`}
+                          >
+                            {watcherStatus?.whatsapp.enabled ? 'On' : 'Off'}
+                          </button>
+                        </div>
+
+                        {watcherStatus?.win_toast.os_notifications_enabled === false && (
+                          <p className="rounded-lg border border-amber-500/25 bg-amber-500/10 px-2 py-1.5 text-[10px] leading-snug text-amber-200">
+                            Windows Notifications are OFF, so WhatsApp suspends tray updates until opened. Turn ON Windows Settings → System → Notifications for instant background alerts.
+                          </p>
+                        )}
+
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-neutral-300">
+                            Gmail ({watcherStatus?.gmail.mode ?? 'unconfigured'})
+                          </span>
+                          <button
+                            type="button"
+                            disabled={savingWatchers}
+                            onClick={() =>
+                              void handleToggleWatcher(
+                                'gmail_enabled',
+                                !(watcherStatus?.gmail.enabled ?? true),
+                              )
+                            }
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                              watcherStatus?.gmail.enabled
+                                ? 'bg-sky-500/20 text-sky-300'
+                                : 'bg-white/10 text-neutral-400'
+                            }`}
+                          >
+                            {watcherStatus?.gmail.enabled ? 'On' : 'Off'}
+                          </button>
+                        </div>
+
+                        <form onSubmit={handleSaveGmailConfig} className="space-y-1.5 pt-1">
+                          <input
+                            type="email"
+                            value={gmailEmailDraft}
+                            onChange={e => setGmailEmailDraft(e.target.value)}
+                            placeholder="Gmail address (you@gmail.com)"
+                            className="w-full rounded-lg border border-white/[0.07] bg-[#0b0b0b] px-2.5 py-1 text-[11px] text-white placeholder-neutral-500 focus:outline-none"
+                          />
+                          <div className="flex gap-1">
+                            <input
+                              type="password"
+                              value={gmailPasswordDraft}
+                              onChange={e => setGmailPasswordDraft(e.target.value)}
+                              placeholder={
+                                watcherStatus?.gmail.gmail_password_set
+                                  ? 'App Password saved (re-enter to change)'
+                                  : '16-char Google App Password'
+                              }
+                              className="min-w-0 flex-1 rounded-lg border border-white/[0.07] bg-[#0b0b0b] px-2.5 py-1 text-[11px] text-white placeholder-neutral-500 focus:outline-none"
+                            />
+                            <button
+                              type="submit"
+                              disabled={savingWatchers || !gmailEmailDraft.trim()}
+                              className="btn-interactive rounded-lg bg-[#2a2a2a] px-2.5 py-1 text-[11px] text-white hover:bg-white hover:text-black disabled:opacity-40"
+                            >
+                              Save
+                            </button>
+                          </div>
+                          {watcherStatus?.gmail.last_error && (
+                            <p className="text-[10px] text-rose-400">{watcherStatus.gmail.last_error}</p>
+                          )}
+                        </form>
+                      </div>
+
+                      {/* VIP / Mute Rules */}
+                      <div className="space-y-2 rounded-xl border border-white/[0.07] bg-[#121212] p-2.5 text-xs">
+                        <span className="font-semibold text-neutral-200">VIP & Mute Rules</span>
+                        <form onSubmit={handleAddAlertRule} className="space-y-1.5">
+                          <div className="flex gap-1">
+                            <select
+                              value={ruleSource}
+                              onChange={e => setRuleSource(e.target.value as 'all' | 'whatsapp' | 'gmail')}
+                              className="rounded-lg border border-white/[0.07] bg-[#0b0b0b] px-1.5 py-1 text-[11px] text-neutral-200"
+                            >
+                              <option value="all">all</option>
+                              <option value="whatsapp">whatsapp</option>
+                              <option value="gmail">gmail</option>
+                            </select>
+                            <select
+                              value={ruleType}
+                              onChange={e => setRuleType(e.target.value as 'vip' | 'mute' | 'keyword')}
+                              className="rounded-lg border border-white/[0.07] bg-[#0b0b0b] px-1.5 py-1 text-[11px] text-neutral-200"
+                            >
+                              <option value="vip">vip</option>
+                              <option value="mute">mute</option>
+                              <option value="keyword">keyword</option>
+                            </select>
+                          </div>
+                          <div className="flex gap-1">
+                            <input
+                              type="text"
+                              value={rulePattern}
+                              onChange={e => setRulePattern(e.target.value)}
+                              placeholder="Sender or keyword (e.g. Mom, OTP)"
+                              className="min-w-0 flex-1 rounded-lg border border-white/[0.07] bg-[#0b0b0b] px-2.5 py-1 text-[11px] text-white placeholder-neutral-500 focus:outline-none"
+                            />
+                            <button
+                              type="submit"
+                              className="btn-interactive rounded-lg bg-[#2a2a2a] px-2.5 py-1 text-[11px] text-white hover:bg-white hover:text-black"
+                            >
+                              <Plus className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </form>
+                        {alertRules.length > 0 && (
+                          <div className="space-y-1">
+                            {alertRules.map(rule => (
+                              <div
+                                key={rule.id}
+                                className="flex items-center justify-between rounded-lg bg-[#0b0b0b] px-2 py-1 text-[11px]"
+                              >
+                                <span className="truncate text-neutral-300">
+                                  <span className="uppercase text-neutral-500">[{rule.source}/{rule.rule_type}]</span>{' '}
+                                  {rule.pattern}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void api.deleteAlertRule(rule.id).then(() => void refreshSidebarData())
+                                  }
+                                  className="text-neutral-500 hover:text-rose-400"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
                     </div>
                   )}
 

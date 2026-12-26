@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import base64
 import io
+import json
+import re
 from typing import Any
 
 import win32con
 import win32gui
 from openai import OpenAI
-from PIL import ImageGrab
+from PIL import ImageDraw, ImageFilter, ImageGrab
 
 from backend.config import get_settings
 from backend.llm.model_router import PROVIDER_PRESETS
@@ -21,6 +23,65 @@ _SKIP_TITLES = frozenset({
     "windows input experience",
     "",
 })
+
+
+def _sanitize_plain_text(text: str) -> str:
+    """Strip Markdown (**bold**, backticks, headers, '*' bullets) for crisp plain-text HUD output."""
+    cleaned = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+    cleaned = re.sub(r"__(.+?)__", r"\1", cleaned)
+    cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
+    cleaned = re.sub(r"^\s*#{1,6}\s+", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"^\s*\*\s+", "• ", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"\*{2,}", "", cleaned)
+    return cleaned.strip()
+
+
+def _get_peter_pool_overlay_rects() -> list[tuple[int, int, int, int]]:
+    """Return screen rects of Peter Pool's own floating Overlay / Island windows."""
+    rects: list[tuple[int, int, int, int]] = []
+
+    def _cb(hwnd: int, _extra: Any) -> bool:
+        if win32gui.IsWindowVisible(hwnd) and not win32gui.IsIconic(hwnd):
+            title = (win32gui.GetWindowText(hwnd) or "").strip().lower()
+            if title in ("peter pool", "peter pool island"):
+                try:
+                    l, t, r, b = win32gui.GetWindowRect(hwnd)
+                    if (r - l) > 40 and (b - t) > 20 and (r - l) < 900:
+                        rects.append((int(l), int(t), int(r), int(b)))
+                except Exception:
+                    pass
+        return True
+
+    try:
+        win32gui.EnumWindows(_cb, None)
+    except Exception:
+        pass
+    return rects
+
+
+def _point_in_rects(x: int, y: int, rects: list[tuple[int, int, int, int]]) -> bool:
+    return any(l <= x <= r and t <= y <= b for l, t, r, b in rects)
+
+
+def _get_visible_window_titles(limit: int = 10) -> list[str]:
+    """List top visible non-assistant application windows in Z-order for surroundings awareness."""
+    titles: list[str] = []
+    seen: set[str] = set()
+    cur = win32gui.GetTopWindow(0)
+    while cur and len(titles) < limit:
+        if win32gui.IsWindowVisible(cur) and not win32gui.IsIconic(cur):
+            title = (win32gui.GetWindowText(cur) or "").strip()
+            low = title.lower()
+            if low not in _SKIP_TITLES and low not in seen:
+                try:
+                    l, t, r, b = win32gui.GetWindowRect(cur)
+                    if (r - l) > 160 and (b - t) > 90:
+                        seen.add(low)
+                        titles.append(title)
+                except Exception:
+                    pass
+        cur = win32gui.GetWindow(cur, win32con.GW_HWNDNEXT)
+    return titles
 
 
 def _resolve_target_hwnd(window_title: str = "") -> int | None:
@@ -44,13 +105,12 @@ def _resolve_target_hwnd(window_title: str = "") -> int | None:
             return fg if fg else None
         return None
 
-    # Walk Z-order top-down so Peter Pool's own Overlay/Island doesn't hide the user's app
     cur = win32gui.GetTopWindow(0)
     while cur:
         if win32gui.IsWindowVisible(cur) and not win32gui.IsIconic(cur):
             title = (win32gui.GetWindowText(cur) or "").strip()
             low = title.lower()
-            if low not in _SKIP_TITLES and "peter pool" not in low:
+            if low not in _SKIP_TITLES:
                 try:
                     l, t, r, b = win32gui.GetWindowRect(cur)
                     if (r - l) > 120 and (b - t) > 80:
@@ -63,19 +123,37 @@ def _resolve_target_hwnd(window_title: str = "") -> int | None:
     return fg if fg else None
 
 
-def read_ui_elements(window_title: str = "", max_items: int = 55) -> dict[str, Any]:
-    """Read structured interactive controls & visible labels from the active/named window via UIA."""
+def _classify_region(
+    cx: int,
+    cy: int,
+    win_rect: tuple[int, int, int, int],
+) -> str:
+    l, t, r, b = win_rect
+    w = max(1, r - l)
+    h = max(1, b - t)
+    if cy <= t + min(185, int(h * 0.24)):
+        return "top-bar"
+    if cy >= b - 60:
+        return "bottom"
+    if cx <= l + int(w * 0.24):
+        return "sidebar"
+    return "main"
+
+
+def read_ui_elements(window_title: str = "", max_items: int = 90) -> dict[str, Any]:
+    """Read structured interactive controls & visible labels (with region tags) via UIA."""
     hwnd = _resolve_target_hwnd(window_title)
     if not hwnd:
-        return {"window_title": "", "elements": [], "count": 0}
+        return {"window_title": "", "window_rect": [0, 0, 0, 0], "elements": [], "count": 0}
 
     title = (win32gui.GetWindowText(hwnd) or "").strip()
     try:
         win_rect = win32gui.GetWindowRect(hwnd)
     except Exception:
-        win_rect = (0, 0, 0, 0)
+        win_rect = (0, 0, 1536, 864)
 
-    elements: list[dict[str, Any]] = []
+    overlay_rects = _get_peter_pool_overlay_rects()
+    raw_elements: list[tuple[int, int, dict[str, Any]]] = []
     seen: set[tuple[str, str]] = set()
 
     try:
@@ -86,10 +164,11 @@ def read_ui_elements(window_title: str = "", max_items: int = 55) -> dict[str, A
                 uia_mod.UIA_EditControlTypeId: "input",
                 uia_mod.UIA_TabItemControlTypeId: "tab",
                 uia_mod.UIA_MenuItemControlTypeId: "menu",
+                uia_mod.UIA_HyperlinkControlTypeId: "link",
                 uia_mod.UIA_ListItemControlTypeId: "item",
                 uia_mod.UIA_DataItemControlTypeId: "row",
-                uia_mod.UIA_HyperlinkControlTypeId: "link",
                 uia_mod.UIA_TextControlTypeId: "text",
+                uia_mod.UIA_CustomControlTypeId: "control",
             }
             type_ids = list(type_map.keys())
             cond = uia.CreatePropertyCondition(uia_mod.UIA_ControlTypePropertyId, type_ids[0])
@@ -98,10 +177,8 @@ def read_ui_elements(window_title: str = "", max_items: int = 55) -> dict[str, A
                 cond = uia.CreateOrCondition(cond, nxt)
 
             els = root.FindAll(uia_mod.TreeScope_Descendants, cond)
-            limit = min(int(els.Length), 320)
+            limit = min(int(els.Length), 900)
             for i in range(limit):
-                if len(elements) >= max_items:
-                    break
                 try:
                     el = els.GetElement(i)
                     name = (el.CurrentName or "").strip()
@@ -114,22 +191,34 @@ def read_ui_elements(window_title: str = "", max_items: int = 55) -> dict[str, A
                     h = int(r.bottom - r.top)
                     if w <= 2 or h <= 2 or r.right <= 0 or r.bottom <= 0:
                         continue
+                    cx = int((r.left + r.right) // 2)
+                    cy = int((r.top + r.bottom) // 2)
+                    if _point_in_rects(cx, cy, overlay_rects):
+                        continue
                     key = (kind, name[:120].lower())
                     if key in seen:
                         continue
                     seen.add(key)
-                    elements.append(
-                        {
-                            "kind": kind,
-                            "text": name[:140],
-                            "center": [int((r.left + r.right) // 2), int((r.top + r.bottom) // 2)],
-                        }
+                    region = _classify_region(cx, cy, win_rect)
+                    raw_elements.append(
+                        (
+                            cy,
+                            cx,
+                            {
+                                "kind": kind,
+                                "region": region,
+                                "text": name[:140],
+                                "center": [cx, cy],
+                            },
+                        )
                     )
                 except Exception:
                     continue
     except Exception:
         pass
 
+    raw_elements.sort(key=lambda entry: (entry[0], entry[1]))
+    elements = [item[2] for item in raw_elements[:max_items]]
     return {
         "window_title": title,
         "window_rect": list(win_rect),
@@ -139,13 +228,23 @@ def read_ui_elements(window_title: str = "", max_items: int = 55) -> dict[str, A
 
 
 def _capture_screen_jpeg_b64() -> tuple[str, int, int]:
+    """Capture screen and blur out Peter Pool's floating overlay so vision reads the real workspace."""
     img = ImageGrab.grab()
     orig_w, orig_h = img.width, img.height
     if img.mode != "RGB":
         img = img.convert("RGB")
+
+    for l, t, r, b in _get_peter_pool_overlay_rects():
+        box = (max(0, l), max(0, t), min(orig_w, r), min(orig_h, b))
+        if box[2] > box[0] and box[3] > box[1]:
+            patch = img.crop(box).filter(ImageFilter.GaussianBlur(radius=18))
+            img.paste(patch, box[:2])
+            draw = ImageDraw.Draw(img)
+            draw.rectangle(box, outline=(60, 60, 68), width=1)
+
     img.thumbnail((1280, 1280))
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=78)
+    img.save(buf, format="JPEG", quality=80)
     return base64.b64encode(buf.getvalue()).decode("ascii"), orig_w, orig_h
 
 
@@ -154,8 +253,9 @@ def _analyze_screen_with_vision(
     window_title: str,
     elements: list[dict[str, Any]],
     image_b64: str,
+    open_windows: list[str] | None = None,
 ) -> tuple[str | None, str | None]:
-    """Send compressed screenshot + UIA hints to Gemini Vision for holistic screen understanding."""
+    """Send compressed screenshot + surroundings + UIA hints to Gemini Vision for plain-text understanding."""
     cfg = get_settings()
     gemini_keys = cfg.resolved_gemini_keys()
     if not gemini_keys:
@@ -169,12 +269,16 @@ def _analyze_screen_with_vision(
             candidates.append(fallback_model)
 
     uia_lines = "\n".join(
-        f"- [{item['kind']}] {item['text']}" for item in elements[:25]
+        f"- [{item.get('region', 'main')} | {item['kind']}] {item['text']}"
+        for item in elements[:40]
     ) or "(none captured)"
+    win_list = ", ".join(open_windows or []) or window_title or "Unknown"
+
     user_prompt = (
-        f"Active window behind assistant: {window_title or 'Desktop'}\n"
-        f"Question/Task: {question.strip() or 'Summarize everything visible on screen concisely: active app, main content, open chats/pages/media, and obvious next actions.'}\n"
-        f"Visible UIA labels:\n{uia_lines}"
+        f"Primary window under inspection: {window_title or 'Desktop'}\n"
+        f"Other visible open windows on PC: {win_list}\n"
+        f"User question/task: {question.strip() or 'Explain what is visible on screen, including the main app/website, top navigation/tabs, surrounding open windows, and key actions available.'}\n"
+        f"Structured UI elements (grouped from top bar downward):\n{uia_lines}"
     )
 
     for gemini_key in gemini_keys:
@@ -192,7 +296,9 @@ def _analyze_screen_with_vision(
                         {
                             "role": "system",
                             "content": (
-                                "You are Peter Pool's screen reader. Answer directly and accurately based ONLY on what is clearly visible in the screenshot and UIA labels. Be concise."
+                                "You are Peter Pool's screen reader. Output clean plain text ONLY — NEVER use markdown formatting like **, *, #, or backticks; use simple dashes '-' if listing points. "
+                                "Focus strictly on the user's actual open app/website, top bar tabs/buttons, and surrounding windows. Completely ignore any blurred top-center assistant overlay box. "
+                                "Only state app names, text, buttons, or icons you can clearly verify from the image or window list; never guess unreadable taskbar icons."
                             ),
                         },
                         {
@@ -209,12 +315,83 @@ def _analyze_screen_with_vision(
                     max_tokens=360,
                     temperature=0.1,
                 )
-                answer = (resp.choices[0].message.content or "").strip()
-                if answer:
-                    return answer, model_name
+                raw = (resp.choices[0].message.content or "").strip()
+                if raw:
+                    return _sanitize_plain_text(raw), model_name
             except Exception:
                 continue
     return None, None
+
+
+def _locate_element_via_vision(
+    label: str,
+    window_title: str,
+    image_b64: str,
+    orig_w: int,
+    orig_h: int,
+) -> tuple[int, int, str] | None:
+    """Fallback visual coordinate grounding (0-1000 grid) for custom/canvas/web buttons."""
+    cfg = get_settings()
+    gemini_keys = cfg.resolved_gemini_keys()
+    if not gemini_keys or orig_w <= 0 or orig_h <= 0:
+        return None
+
+    candidates = ["gemini-2.5-flash", "gemini-3.1-flash-lite", "gemini-3.5-flash"]
+    if cfg.smart_llm_model and "gemini" in cfg.smart_llm_model.lower():
+        candidates.insert(0, cfg.smart_llm_model.strip())
+
+    overlay_rects = _get_peter_pool_overlay_rects()
+    prompt = (
+        f"Target window: {window_title or 'Active Window'}\n"
+        f"Find the UI button, link, tab, icon, or top-bar control described as: '{label}'.\n"
+        "Ignore the blurred center assistant overlay box.\n"
+        'Return ONLY JSON with normalized 0-1000 coordinates relative to the full image: '
+        '{"found": true/false, "x": <0..1000>, "y": <0..1000>, "element": "<short label>"}'
+    )
+
+    for gemini_key in gemini_keys:
+        client = OpenAI(
+            base_url=PROVIDER_PRESETS["gemini"]["url"],
+            api_key=gemini_key,
+            timeout=15.0,
+            max_retries=0,
+        )
+        for model_name in candidates:
+            try:
+                resp = client.chat.completions.create(
+                    model=model_name,
+                    messages=[
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": prompt},
+                                {
+                                    "type": "image_url",
+                                    "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"},
+                                },
+                            ],
+                        }
+                    ],
+                    max_tokens=90,
+                    temperature=0.0,
+                )
+                raw = (resp.choices[0].message.content or "").strip()
+                fenced = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+                data = json.loads(fenced.group(0) if fenced else raw)
+                if not data.get("found"):
+                    continue
+                nx = float(data["x"])
+                ny = float(data["y"])
+                if not (0.0 <= nx <= 1000.0 and 0.0 <= ny <= 1000.0):
+                    continue
+                px = int(round((nx / 1000.0) * orig_w))
+                py = int(round((ny / 1000.0) * orig_h))
+                if _point_in_rects(px, py, overlay_rects):
+                    continue
+                return px, py, str(data.get("element") or label).strip()
+            except Exception:
+                continue
+    return None
 
 
 def read_screen(
@@ -222,15 +399,19 @@ def read_screen(
     window_title: str = "",
     include_vision: bool = True,
 ) -> dict[str, Any]:
-    """Read & understand the current screen via Windows UI Automation + optional Gemini Vision."""
-    uia_info = read_ui_elements(window_title=window_title)
+    """Read & understand the screen behind Peter Pool via Windows UIA + surroundings + Gemini Vision."""
+    uia_info = read_ui_elements(window_title=window_title, max_items=90)
+    open_windows = _get_visible_window_titles()
     summary_lines = [
-        f"[{e['kind']}] {e['text']}" for e in uia_info["elements"][:18]
+        f"- [{e.get('region', 'main')} | {e['kind']}] {e['text']}"
+        for e in uia_info["elements"][:22]
     ]
     uia_summary = (
-        f"Window: {uia_info['window_title'] or 'Unknown'}\n" + "\n".join(summary_lines)
+        f"Active window: {uia_info['window_title'] or 'Unknown'}\n"
+        + (f"Other open windows: {', '.join(open_windows[:6])}\n" if open_windows else "")
+        + "\n".join(summary_lines)
         if summary_lines
-        else f"Window: {uia_info['window_title'] or 'Desktop'} (no UIA labels extracted)"
+        else f"Active window: {uia_info['window_title'] or 'Desktop'} (no UIA labels extracted)"
     )
 
     vision_summary: str | None = None
@@ -245,46 +426,98 @@ def read_screen(
                 window_title=uia_info["window_title"],
                 elements=uia_info["elements"],
                 image_b64=b64,
+                open_windows=open_windows,
             )
         except Exception:
             pass
 
     return {
         "window_title": uia_info["window_title"],
+        "open_windows": open_windows,
         "screen_size": [width, height] if width else None,
         "vision_used": bool(vision_summary),
         "vision_model": vision_model,
         "summary": vision_summary or uia_summary,
-        "ui_elements": uia_info["elements"][:30],
+        "ui_elements": uia_info["elements"][:45],
     }
 
 
 def click_screen_element(label: str, window_title: str = "") -> dict[str, Any]:
-    """Find a visible UI control by label via UIA on the active/named window and click it."""
-    needle = label.strip().lower()
-    if not needle:
+    """Find a visible button/tab/link/element via UIA (or Vision fallback) and click it cleanly."""
+    raw_label = label.strip()
+    if not raw_label:
         raise ValueError("Element label cannot be empty.")
 
-    uia_info = read_ui_elements(window_title=window_title, max_items=80)
-    matches = [
-        el
-        for el in uia_info["elements"]
-        if needle == el["text"].lower() or needle in el["text"].lower()
-    ]
-    if not matches:
-        raise ValueError(
-            f"Could not find UI element '{label}' in '{uia_info['window_title'] or 'active window'}'."
+    prefer_top_bar = bool(re.search(r"\b(?:top\s*bar|navbar|header|tab|menu\s*bar)\b", raw_label, flags=re.I))
+    clean_needle = re.sub(
+        r"\b(?:the|button|tab|link|icon|option|item|in\s+(?:the\s+)?top\s*bar|on\s+(?:the\s+)?top|in\s+header|on\s+screen)\b",
+        " ",
+        raw_label.lower(),
+    )
+    clean_needle = re.sub(r"\s+", " ", clean_needle).strip() or raw_label.lower()
+
+    uia_info = read_ui_elements(window_title=window_title, max_items=90)
+    overlay_rects = _get_peter_pool_overlay_rects()
+
+    scored_uia: list[tuple[tuple[int, int, int], dict[str, Any]]] = []
+    tokens = [t for t in clean_needle.split() if len(t) >= 2] or [clean_needle]
+    for el in uia_info["elements"]:
+        text_low = el["text"].lower()
+        cx, cy = el["center"]
+        if _point_in_rects(cx, cy, overlay_rects):
+            continue
+        exact = 1 if text_low == clean_needle else 0
+        sub = 1 if clean_needle in text_low else 0
+        tok_hits = sum(1 for t in tokens if t in text_low)
+        if not exact and not sub and tok_hits < len(tokens):
+            continue
+        region_bonus = 1 if (prefer_top_bar and el.get("region") == "top-bar") else 0
+        kind_bonus = 1 if el.get("kind") in ("button", "link", "tab", "menu") else 0
+        scored_uia.append(
+            ((exact * 10 + sub * 5 + region_bonus * 4 + kind_bonus * 2, -len(text_low), -cy), el)
         )
 
-    matches.sort(key=lambda item: (0 if item["text"].lower() == needle else 1, len(item["text"])))
-    chosen = matches[0]
-    if uia_info["window_title"]:
-        desktop.switch_window(uia_info["window_title"])
-    cx, cy = chosen["center"]
-    app_actions._win32_click(cx, cy)
-    return {
-        "clicked": chosen["text"],
-        "kind": chosen["kind"],
-        "coordinates": [cx, cy],
-        "window_title": uia_info["window_title"],
-    }
+    if scored_uia:
+        scored_uia.sort(key=lambda item: item[0], reverse=True)
+        chosen = scored_uia[0][1]
+        if uia_info["window_title"]:
+            desktop.switch_window(uia_info["window_title"])
+        cx, cy = chosen["center"]
+        app_actions._win32_click(cx, cy)
+        return {
+            "clicked": chosen["text"],
+            "kind": chosen["kind"],
+            "region": chosen.get("region", "main"),
+            "method": "uia",
+            "coordinates": [cx, cy],
+            "window_title": uia_info["window_title"],
+        }
+
+    # Vision coordinate grounding fallback for web/canvas/unlabelled UI elements
+    try:
+        b64, orig_w, orig_h = _capture_screen_jpeg_b64()
+        located = _locate_element_via_vision(
+            label=raw_label,
+            window_title=uia_info["window_title"],
+            image_b64=b64,
+            orig_w=orig_w,
+            orig_h=orig_h,
+        )
+        if located is not None:
+            px, py, elem_name = located
+            if uia_info["window_title"]:
+                desktop.switch_window(uia_info["window_title"])
+            app_actions._win32_click(px, py)
+            return {
+                "clicked": elem_name,
+                "kind": "visual",
+                "method": "vision",
+                "coordinates": [px, py],
+                "window_title": uia_info["window_title"],
+            }
+    except Exception:
+        pass
+
+    raise ValueError(
+        f"Could not find UI element '{label}' in '{uia_info['window_title'] or 'active window'}'."
+    )

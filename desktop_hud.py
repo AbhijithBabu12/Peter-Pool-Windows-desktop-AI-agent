@@ -69,6 +69,7 @@ class WindowsTrayIcon:
         self.on_console = on_console
         self.on_quit = on_quit
         self.hwnd: int | None = None
+        self._hicon: int = 0
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
@@ -120,11 +121,34 @@ class WindowsTrayIcon:
                 hicon = 0
         if not hicon:
             hicon = win32gui.LoadIcon(0, win32con.IDI_APPLICATION)
+        self._hicon = hicon
 
         flags = win32gui.NIF_ICON | win32gui.NIF_MESSAGE | win32gui.NIF_TIP
         nid = (self.hwnd, 0, flags, WM_TRAYICON, hicon, "Peter Pool — Ctrl+Shift+Space")
         win32gui.Shell_NotifyIcon(win32gui.NIM_ADD, nid)
         win32gui.PumpMessages()
+
+    def show_balloon(self, title: str, message: str) -> None:
+        """Display a native System Tray balloon tip for reminders."""
+        if not self.hwnd:
+            return
+        try:
+            flags = win32gui.NIF_ICON | win32gui.NIF_MESSAGE | win32gui.NIF_TIP | win32gui.NIF_INFO
+            nid = (
+                self.hwnd,
+                0,
+                flags,
+                WM_TRAYICON,
+                self._hicon,
+                "Peter Pool — Ctrl+Shift+Space",
+                message[:250],
+                10,
+                title[:60],
+                win32gui.NIIF_INFO,
+            )
+            win32gui.Shell_NotifyIcon(win32gui.NIM_MODIFY, nid)
+        except Exception:
+            pass
 
     def _show_menu(self) -> None:
         menu = win32gui.CreatePopupMenu()
@@ -871,6 +895,11 @@ class SkyHudApp:
 
     def __init__(self) -> None:
         self._set_app_user_model_id()
+        self._reminder_stop = threading.Event()
+        self._last_reminder_seq = 0
+        self._last_alert_seq = 0
+        self._island_popup_timer: threading.Timer | None = None
+        self._island_popup_lock = threading.Lock()
         self.bridge = HudBridge()
         self.island = NativeDynamicIsland(
             on_new_chat=self.bridge.open_new_chat_overlay,
@@ -916,6 +945,11 @@ class SkyHudApp:
             pass
 
     def quit_app(self) -> None:
+        self._reminder_stop.set()
+        with self._island_popup_lock:
+            if self._island_popup_timer is not None:
+                self._island_popup_timer.cancel()
+                self._island_popup_timer = None
         self.bridge._stop_stream()
         self.island.stop()
         self.tray.stop()
@@ -923,6 +957,76 @@ class SkyHudApp:
             self.window.destroy()
         except Exception:
             pass
+
+    def _show_island_notification(self, text: str) -> None:
+        """Pop the Dynamic Island outside any active window without stealing focus."""
+        self.island.set_state(status_text=text)
+        self.island.show()
+        with self._island_popup_lock:
+            if self._island_popup_timer is not None:
+                self._island_popup_timer.cancel()
+                self._island_popup_timer = None
+            if self.bridge.mode != "mini" and not self.bridge.hidden:
+                def _auto_tuck() -> None:
+                    if self.bridge.mode != "mini" and not self.bridge.hidden:
+                        self.island.clear_output()
+                        self.island.hide()
+
+                t = threading.Timer(10.0, _auto_tuck)
+                t.daemon = True
+                self._island_popup_timer = t
+                t.start()
+
+    def _start_reminder_poller(self) -> None:
+        def poll_loop() -> None:
+            while not self._reminder_stop.is_set():
+                try:
+                    with httpx.Client(timeout=3.0) as client:
+                        resp = client.get(
+                            f"{API_BASE}/reminders/notifications",
+                            params={"since": self._last_reminder_seq},
+                        )
+                        if resp.status_code == 200:
+                            data = resp.json()
+                            items = data.get("notifications") or []
+                            latest_seq = int(data.get("latest_seq") or self._last_reminder_seq)
+                            if latest_seq > self._last_reminder_seq:
+                                self._last_reminder_seq = latest_seq
+                            for item in items:
+                                title = str(item.get("title") or "Reminder").strip()
+                                self.tray.show_balloon("Peter Pool Reminder", title)
+                                self._show_island_notification(f"Reminder: {title}")
+                                self.bridge._eval_js(
+                                    f"window.__peterPoolReminderTriggered?.({json.dumps(item)})"
+                                )
+
+                        a_resp = client.get(
+                            f"{API_BASE}/alerts/notifications",
+                            params={"since": self._last_alert_seq},
+                        )
+                        if a_resp.status_code == 200:
+                            a_data = a_resp.json()
+                            a_items = a_data.get("notifications") or []
+                            a_latest = int(a_data.get("latest_seq") or self._last_alert_seq)
+                            if a_latest > self._last_alert_seq:
+                                self._last_alert_seq = a_latest
+                            for item in a_items:
+                                src = str(item.get("source") or "app")
+                                label = "WhatsApp" if src == "whatsapp" else src.title()
+                                sender = str(item.get("sender") or label).strip()
+                                title = str(item.get("title") or "New alert").strip()
+                                summary = f"{label} • {sender}: {title}" if sender.lower() != label.lower() else f"{label}: {title}"
+                                self.tray.show_balloon(f"Peter Pool • {label}", f"{sender}: {title}")
+                                self._show_island_notification(summary)
+                                self.bridge._eval_js(
+                                    f"window.__peterPoolAlertTriggered?.({json.dumps(item)})"
+                                )
+                except Exception:
+                    pass
+                if self._reminder_stop.wait(1.0):
+                    break
+
+        threading.Thread(target=poll_loop, name="hud-notification-poller", daemon=True).start()
 
     def _start_hotkey_listener(self) -> None:
         def listen() -> None:
@@ -943,6 +1047,7 @@ class SkyHudApp:
         self.tray.start()
         self.island.start(initially_visible=True)
         self._start_hotkey_listener()
+        self._start_reminder_poller()
 
         def _on_started() -> None:
             self.bridge._run_on_ui(self.bridge._apply_current_window_icon)
@@ -951,6 +1056,7 @@ class SkyHudApp:
             _on_started,
             gui="edgechromium",
         )
+        self._reminder_stop.set()
         self.island.stop()
         self.tray.stop()
 

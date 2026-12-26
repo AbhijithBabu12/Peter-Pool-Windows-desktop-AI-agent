@@ -46,6 +46,21 @@ class Settings(BaseSettings):
     )
     history_window: int = Field(default=8, ge=1, le=30, alias="HISTORY_WINDOW")
 
+    # Optional Alert Hub watchers (WhatsApp & Gmail)
+    gmail_email: str = Field(default="", alias="GMAIL_EMAIL")
+    gmail_app_password: str = Field(default="", alias="GMAIL_APP_PASSWORD")
+    gmail_oauth_credentials_path: str = Field(
+        default="data/gmail_credentials.json",
+        alias="GMAIL_OAUTH_CREDENTIALS_PATH",
+    )
+    gmail_oauth_token_path: str = Field(
+        default="data/gmail_token.json",
+        alias="GMAIL_OAUTH_TOKEN_PATH",
+    )
+    whatsapp_alerts_enabled: bool = Field(default=True, alias="WHATSAPP_ALERTS_ENABLED")
+    gmail_alerts_enabled: bool = Field(default=True, alias="GMAIL_ALERTS_ENABLED")
+    win_toast_alerts_enabled: bool = Field(default=True, alias="WIN_TOAST_ALERTS_ENABLED")
+
     def resolved_groq_keys(self) -> list[str]:
         """Return deduplicated non-empty Groq API keys in priority order."""
         out: list[str] = []

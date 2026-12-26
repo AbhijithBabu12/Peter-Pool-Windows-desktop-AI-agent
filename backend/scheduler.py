@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 import logging
 import threading
 from typing import Any, Callable
@@ -17,7 +18,7 @@ class ReminderScheduler:
     def __init__(
         self,
         db: Database,
-        interval_seconds: float = 15.0,
+        interval_seconds: float = 5.0,
         notifier: Callable[[str, str], dict[str, Any]] = send_windows_notification,
     ) -> None:
         self.db = db
@@ -25,6 +26,8 @@ class ReminderScheduler:
         self.notifier = notifier
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._next_seq: int = 1
         self.paused: bool = False
         self.recent_notifications: list[dict[str, Any]] = []
 
@@ -35,13 +38,34 @@ class ReminderScheduler:
         due_items = pop_due_reminders(self.db)
         for item in due_items:
             result = self.notifier("Desktop Agent Reminder", item["title"])
-            record = {**item, "notification": result}
-            self.recent_notifications.append(record)
-            if len(self.recent_notifications) > 50:
-                self.recent_notifications = self.recent_notifications[-50:]
+            now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+            with self._lock:
+                seq = self._next_seq
+                self._next_seq += 1
+                record = {
+                    **item,
+                    "seq": seq,
+                    "triggered_at": now_iso,
+                    "notification": result,
+                }
+                self.recent_notifications.append(record)
+                if len(self.recent_notifications) > 50:
+                    self.recent_notifications = self.recent_notifications[-50:]
         return due_items
 
+    def get_notifications(self, since_seq: int = 0) -> dict[str, Any]:
+        """Return recent triggered reminder alerts with seq > since_seq."""
+        with self._lock:
+            latest_seq = self._next_seq - 1
+            items = [n for n in self.recent_notifications if int(n.get("seq", 0)) > since_seq]
+        return {"latest_seq": latest_seq, "notifications": items}
+
     def _run_loop(self) -> None:
+        # Check immediately on startup so missed/immediate reminders fire right away.
+        try:
+            self.check_once()
+        except Exception:
+            logger.exception("ReminderScheduler initial check failed")
         while not self._stop_event.wait(self.interval_seconds):
             try:
                 self.check_once()

@@ -19,6 +19,8 @@ from openai import APIError
 from pydantic import BaseModel, Field
 
 from backend.agent.controller import AgentController
+from backend.alerts.hub import AlertHub
+from backend.alerts.manager import AlertManager
 from backend.config import Settings, get_settings
 from backend.database.db import Database
 from backend.llm.mobile_llm_client import MobileLLM
@@ -67,6 +69,27 @@ class LlmConfigRequest(BaseModel):
     smart_api_key: str | None = Field(default=None, max_length=250)
 
 
+class AlertRuleCreateRequest(BaseModel):
+    source: str = Field(default="all", min_length=1, max_length=40)
+    rule_type: Literal["vip", "mute", "keyword"]
+    pattern: str = Field(min_length=1, max_length=120)
+
+
+class AlertWatcherConfigRequest(BaseModel):
+    whatsapp_enabled: bool | None = None
+    gmail_enabled: bool | None = None
+    win_toast_enabled: bool | None = None
+    gmail_email: str | None = Field(default=None, max_length=160)
+    gmail_app_password: str | None = Field(default=None, max_length=160)
+
+
+class AlertTestRequest(BaseModel):
+    source: Literal["whatsapp", "gmail"] = "whatsapp"
+    sender: str = Field(default="WhatsApp Test", min_length=1, max_length=120)
+    title: str = Field(default="Hey, checking Peter Pool alerts!", min_length=1, max_length=200)
+    body: str = Field(default="", max_length=300)
+
+
 def create_app(
     settings: Settings | None = None,
     llm_client: MobileLLM | None = None,
@@ -88,7 +111,9 @@ def create_app(
     conversations = ConversationManager(db)
     long_term_memory = LongTermMemory(db)
     task_memory = TaskMemory(db)
-    registry = ToolRegistry(db)
+    alert_hub = AlertHub(db=db, settings=cfg)
+    alert_manager = AlertManager(hub=alert_hub)
+    registry = ToolRegistry(db, alert_manager=alert_manager)
     controller = AgentController(
         llm=llm,
         conversations=conversations,
@@ -104,11 +129,13 @@ def create_app(
     async def lifespan(_app: FastAPI):
         if enable_scheduler:
             scheduler.start()
+            alert_manager.start()
             transcriber.prewarm_async()
         try:
             yield
         finally:
             if enable_scheduler:
+                alert_manager.stop()
                 scheduler.stop()
 
     app = FastAPI(
@@ -133,6 +160,8 @@ def create_app(
     app.state.router = router
     app.state.controller = controller
     app.state.scheduler = scheduler
+    app.state.alert_hub = alert_hub
+    app.state.alert_manager = alert_manager
     app.state.transcriber = transcriber
 
     @app.get("/health")
@@ -154,11 +183,13 @@ def create_app(
     @app.post("/agent/pause")
     def pause_agent():
         scheduler.paused = True
+        alert_manager.paused = True
         return {"paused": True}
 
     @app.post("/agent/resume")
     def resume_agent():
         scheduler.paused = False
+        alert_manager.paused = False
         return {"paused": False}
 
     @app.get("/health/llm")
@@ -297,6 +328,10 @@ def create_app(
     def list_reminders(status: str | None = None):
         return reminder_tools.list_reminders(db, status=status)
 
+    @app.get("/reminders/notifications")
+    def list_reminder_notifications(since: int = Query(default=0, ge=0)):
+        return scheduler.get_notifications(since_seq=since)
+
     @app.post("/reminders")
     def create_reminder(request: ReminderCreateRequest):
         try:
@@ -310,6 +345,104 @@ def create_app(
         if not result["cancelled"]:
             raise HTTPException(status_code=404, detail="Pending reminder not found")
         return result
+
+    @app.get("/alerts")
+    def list_alerts(
+        source: str | None = None,
+        status: str | None = "active",
+        limit: int = Query(default=40, ge=1, le=100),
+    ):
+        return {
+            "alerts": alert_hub.list_alerts(source=source, status=status, limit=limit),
+            "unread_count": alert_hub.unread_count(),
+        }
+
+    @app.get("/alerts/notifications")
+    def list_alert_notifications(since: int = Query(default=0, ge=0)):
+        return alert_hub.get_notifications(since_seq=since)
+
+    @app.post("/alerts/{alert_id}/read")
+    def mark_alert_read(alert_id: int):
+        if not alert_hub.set_status(alert_id, "read"):
+            raise HTTPException(status_code=404, detail="Alert not found")
+        return {"id": alert_id, "status": "read", "unread_count": alert_hub.unread_count()}
+
+    @app.post("/alerts/{alert_id}/dismiss")
+    def dismiss_alert(alert_id: int):
+        if not alert_hub.set_status(alert_id, "dismissed"):
+            raise HTTPException(status_code=404, detail="Alert not found")
+        return {"id": alert_id, "status": "dismissed", "unread_count": alert_hub.unread_count()}
+
+    @app.post("/alerts/read-all")
+    def mark_all_alerts_read(source: str | None = None):
+        updated = alert_hub.mark_all_read(source=source)
+        return {"marked_read": updated, "unread_count": alert_hub.unread_count()}
+
+    @app.get("/alerts/rules")
+    def list_alert_rules(source: str | None = None):
+        return {"rules": alert_hub.list_rules(source=source)}
+
+    @app.post("/alerts/rules")
+    def create_alert_rule(request: AlertRuleCreateRequest):
+        try:
+            return {"rule": alert_hub.add_rule(request.source, request.rule_type, request.pattern)}
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.delete("/alerts/rules/{rule_id}")
+    def delete_alert_rule(rule_id: int):
+        if not alert_hub.delete_rule(rule_id):
+            raise HTTPException(status_code=404, detail="Rule not found")
+        return {"deleted": True, "id": rule_id}
+
+    @app.get("/alerts/watchers")
+    def get_alert_watchers():
+        return alert_manager.watcher_status()
+
+    @app.post("/alerts/watchers/config")
+    def update_alert_watchers_config(request: AlertWatcherConfigRequest):
+        updates: dict[str, str] = {}
+        if request.whatsapp_enabled is not None:
+            updates["whatsapp_enabled"] = "true" if request.whatsapp_enabled else "false"
+        if request.gmail_enabled is not None:
+            updates["gmail_enabled"] = "true" if request.gmail_enabled else "false"
+        if request.win_toast_enabled is not None:
+            updates["win_toast_enabled"] = "true" if request.win_toast_enabled else "false"
+        if request.gmail_email is not None:
+            updates["gmail_email"] = request.gmail_email.strip()
+        if request.gmail_app_password is not None:
+            updates["gmail_app_password"] = request.gmail_app_password.strip().replace(" ", "")
+        if updates:
+            alert_hub.set_config_values(updates)
+        return alert_manager.watcher_status()
+
+    @app.post("/alerts/watchers/check")
+    def check_alert_watchers_now():
+        new_items = alert_manager.check_once(force=True)
+        return {"new_alerts": new_items, "status": alert_manager.watcher_status()}
+
+    @app.post("/alerts/gmail/oauth")
+    def connect_gmail_oauth():
+        try:
+            res = alert_manager.gmail_watcher.start_oauth_flow()
+            return {**res, "status": alert_manager.watcher_status()}
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Gmail OAuth error: {exc}") from exc
+
+    @app.post("/alerts/test")
+    def send_test_alert(request: AlertTestRequest):
+        import time as _t
+
+        item = alert_hub.ingest_alert(
+            source=request.source,
+            external_id=f"test:{request.source}:{int(_t.time() * 1000)}",
+            sender=request.sender,
+            title=request.title,
+            body=request.body,
+        )
+        return {"alert": item, "unread_count": alert_hub.unread_count()}
 
     dist_dir = Path(__file__).resolve().parent.parent / "frontend" / "dist"
     if dist_dir.is_dir():

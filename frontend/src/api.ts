@@ -96,6 +96,64 @@ export interface ReminderItem {
   created_at: string;
 }
 
+export interface ReminderNotification {
+  id: number;
+  seq: number;
+  title: string;
+  remind_at: string;
+  triggered_at: string;
+  status: string;
+  notification?: { delivered?: boolean; toast_enabled?: boolean; error?: string };
+}
+
+export interface AppAlert {
+  id: number;
+  seq?: number;
+  source: string;
+  external_id: string;
+  sender: string;
+  title: string;
+  body: string;
+  priority: 'high' | 'normal' | 'low';
+  status: 'unread' | 'read' | 'dismissed';
+  triggered_at: string;
+}
+
+export interface AlertRule {
+  id: number;
+  source: string;
+  rule_type: 'vip' | 'mute' | 'keyword';
+  pattern: string;
+  enabled: boolean;
+  created_at: string;
+}
+
+export interface AlertWatcherStatus {
+  paused: boolean;
+  unread_count: number;
+  whatsapp: {
+    enabled: boolean;
+    app_running: boolean;
+    app_visible?: boolean;
+    last_error: string;
+  };
+  gmail: {
+    enabled: boolean;
+    mode: 'oauth' | 'imap' | 'unconfigured';
+    configured: boolean;
+    gmail_email: string;
+    gmail_password_set: boolean;
+    oauth_credentials_present: boolean;
+    oauth_token_present: boolean;
+    last_error: string;
+  };
+  win_toast: {
+    enabled: boolean;
+    os_notifications_enabled?: boolean;
+    last_error: string;
+  };
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
@@ -199,6 +257,10 @@ export const api = {
     requestJson<{ deleted: boolean }>(`/memories/${id}`, { method: 'DELETE' }),
   listTasks: () => requestJson<{ tasks: TaskItem[] }>('/tasks?limit=20'),
   listReminders: () => requestJson<{ reminders: ReminderItem[] }>('/reminders'),
+  listDueNotifications: (since: number) =>
+    requestJson<{ latest_seq: number; notifications: ReminderNotification[] }>(
+      `/reminders/notifications?since=${since}`,
+    ),
   createReminder: (title: string, remindAt: string) =>
     requestJson<{ reminder: ReminderItem }>('/reminders', {
       method: 'POST',
@@ -206,4 +268,59 @@ export const api = {
     }),
   cancelReminder: (id: number) =>
     requestJson<{ id: number; cancelled: boolean }>(`/reminders/${id}`, { method: 'DELETE' }),
+  listAlerts: (source?: string, status = 'active') => {
+    const params = new URLSearchParams();
+    if (source && source !== 'all') params.set('source', source);
+    if (status && status !== 'all') params.set('status', status);
+    const qs = params.toString();
+    return requestJson<{ alerts: AppAlert[]; unread_count: number }>(
+      qs ? `/alerts?${qs}` : '/alerts',
+    );
+  },
+  listAlertNotifications: (since: number) =>
+    requestJson<{ latest_seq: number; notifications: AppAlert[] }>(
+      `/alerts/notifications?since=${since}`,
+    ),
+  markAlertRead: (id: number) =>
+    requestJson<{ id: number; unread_count: number }>(`/alerts/${id}/read`, { method: 'POST' }),
+  dismissAlert: (id: number) =>
+    requestJson<{ id: number; unread_count: number }>(`/alerts/${id}/dismiss`, { method: 'POST' }),
+  markAllAlertsRead: (source?: string) =>
+    requestJson<{ marked_read: number; unread_count: number }>(
+      source && source !== 'all' ? `/alerts/read-all?source=${encodeURIComponent(source)}` : '/alerts/read-all',
+      { method: 'POST' },
+    ),
+  listAlertRules: () => requestJson<{ rules: AlertRule[] }>('/alerts/rules'),
+  addAlertRule: (source: string, ruleType: 'vip' | 'mute' | 'keyword', pattern: string) =>
+    requestJson<{ rule: AlertRule }>('/alerts/rules', {
+      method: 'POST',
+      body: JSON.stringify({ source, rule_type: ruleType, pattern }),
+    }),
+  deleteAlertRule: (id: number) =>
+    requestJson<{ deleted: boolean }>(`/alerts/rules/${id}`, { method: 'DELETE' }),
+  getAlertWatchers: () => requestJson<AlertWatcherStatus>('/alerts/watchers'),
+  updateAlertWatchers: (payload: {
+    whatsapp_enabled?: boolean;
+    gmail_enabled?: boolean;
+    win_toast_enabled?: boolean;
+    gmail_email?: string;
+    gmail_app_password?: string;
+  }) =>
+    requestJson<AlertWatcherStatus>('/alerts/watchers/config', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  checkAlertsNow: () =>
+    requestJson<{ new_alerts: AppAlert[]; status: AlertWatcherStatus }>('/alerts/watchers/check', {
+      method: 'POST',
+    }),
+  sendTestAlert: (source: 'whatsapp' | 'gmail') =>
+    requestJson<{ alert: AppAlert; unread_count: number }>('/alerts/test', {
+      method: 'POST',
+      body: JSON.stringify(
+        source === 'whatsapp'
+          ? { source: 'whatsapp', sender: 'Mom', title: 'Call me when you are free' }
+          : { source: 'gmail', sender: 'GitHub', title: 'Security alert: new sign-in' },
+      ),
+    }),
 };

@@ -10,8 +10,9 @@
 
 <p align="center">
   <a href="#what-you-can-do-with-it">Features</a> •
+  <a href="#lightweight-memory--ram-footprint">Low RAM Footprint</a> •
   <a href="#screenshots">Screenshots</a> •
-  <a href="#all-33-built-in-functions">33 Functions</a> •
+  <a href="#all-37-built-in-functions">37 Functions</a> •
   <a href="#architecture--how-we-made-it">Architecture</a> •
   <a href="#how-to-run-it">How to Run</a>
 </p>
@@ -24,35 +25,78 @@ Most desktop AI assistants either force you to run heavy 7B–14B models directl
 
 **Peter Pool splits intelligence from execution:**
 - **Zero local GPU required:** Offload LLM inference to an Android phone over Wi-Fi/USB (Termux + `llama.cpp`), use **Groq / Google Gemini** cloud APIs, or optionally run a local model on the same PC (**Ollama / LM Studio**).
-- **Predictable Python execution:** The LLM never executes raw shell/PowerShell commands. Every request is routed through instant deterministic fast-paths (`<5ms`) or validated against **33 allowlisted desktop tools**.
-- **Built for daily Windows workflow:** Always-accessible **Dynamic Island**, **Dark Floating Overlay**, **Full Console**, live streaming voice recognition with silence auto-stop, screen understanding, WhatsApp & Spotify automation, Chrome profile switching, local media playback, and persistent SQLite memory/reminders.
+- **Predictable Python execution:** The LLM never executes raw shell/PowerShell commands. Every request is routed through instant deterministic fast-paths (`<5ms`) or validated against **37 allowlisted desktop tools**.
+- **Built for daily Windows workflow:** Always-accessible **Dynamic Island**, **Dark Floating Overlay**, **Full Console**, live streaming voice recognition with silence auto-stop, **WhatsApp & Gmail App Alert Hub**, multi-channel **Reminders**, screen understanding, WhatsApp & Spotify automation, Chrome profile switching, local media playback, and persistent SQLite memory.
+
+---
+
+## Lightweight Memory & RAM Footprint
+
+Because LLM inference is offloaded to your **Note 9** or **Groq / Gemini** APIs (and the UI uses Windows' built-in **Edge WebView2** + a native Win32 layered capsule instead of bundling Electron + Chromium), Peter Pool runs comfortably on everyday 8 GB laptops alongside Spotify, Brave/Chrome, and VS Code.
+
+Measured live on Windows 11 (`Task Manager` / `WorkingSetSize`):
+
+| Component | Measured RAM | Role |
+| :--- | :---: | :--- |
+| **FastAPI Backend (`python.exe` / Uvicorn)** | **~105 MB** | 37 tools, SQLite memory, Reminder Scheduler, WhatsApp & Gmail Alert Watchers |
+| **Desktop HUD + Dynamic Island (`pythonw.exe`)** | **~185 MB** | Native Win32 per-pixel alpha Dynamic Island, System Tray, `Ctrl+Shift+Space` hotkey, mic capture |
+| **Edge WebView2 UI (`msedgewebview2.exe`)** | **~362 MB** | Hardware-accelerated React Overlay & Full Console UI |
+| **Local LLM on Laptop** | **0 MB RAM / 0 MB VRAM** | Offloaded to Samsung Note 9 (`llama.cpp`) or cloud (**Groq / Gemini**) |
+| **Total Active Footprint** | **~652 MB** | Full desktop assistant running continuously with live voice, alerts & UI |
+
+> **Fast-path savings:** Common commands (`"open spotify"`, `"play runaway"`, `"check my alerts"`, `"what time is it?"`, `"remind me at 7 PM"`) bypass the LLM completely (`local · fast-path`), taking near-zero CPU and zero API tokens.
 
 ---
 
 ## Screenshots
 
 ### Pure-Black Dynamic Island
-Compact floating top-center pill (`New Chat`, live animated `Mic` with auto-stop VAD, `Overlay`, close to tray) plus a live transparent output bubble underneath:
+Compact floating top-center pill (`New Chat`, live animated `Mic` with auto-stop VAD, `Overlay`, close to tray) plus a live transparent output & alert bubble underneath:
 
 ![Peter Pool Dynamic Island](docs/screenshots/dynamic-island.jpg)
 
 ### Dark Floating Overlay (`Ctrl+Shift+Space`)
-Instant provider & model switcher (**Note 9 / Groq / Gemini**), voice & command bar, speech mute toggle, one-click copy on prompts & replies, and smooth switching between **Island ↔ Overlay ↔ Full UI**:
+Instant provider & model switcher (**Note 9 / Groq / Gemini**), WebGL `SpecularButton` action control, voice & command bar, speech mute toggle, one-click copy on prompts & replies, and smooth switching between **Island ↔ Overlay ↔ Full UI**:
 
 ![Peter Pool Floating Overlay](docs/screenshots/floating-overlay.jpg)
 
+### Spotify Auto-Play from Floating Overlay
+Zero-LLM deterministic fast-path launching and playing tracks directly in **Spotify Desktop** with playback verification:
+
+![Peter Pool Spotify Auto-Play](docs/screenshots/spotify-autoplay.jpg)
+
+### YouTube Playback in Brave Browser
+Browser-aware routing (`"play linus tech tips video in youtube on brave"`) resolving and starting YouTube playback directly inside **Brave**:
+
+![Peter Pool YouTube on Brave](docs/screenshots/youtube-brave.jpg)
+
 ### Full Console Workspace
-Session history sidebar, live multi-agent step stream, **Workspace** drawer (**Reminders**, **Memories**, **Task Logs**), and **Pause / Resume** control:
+Session history sidebar, live multi-agent step stream, **Workspace** drawer (**Alerts Hub**, **Reminders**, **Memories**, **Task Logs**), and **Pause / Resume** control:
 
 ![Peter Pool Full Console](docs/screenshots/full-console.jpg)
 
 ---
 
+## New & Core Features
+
+- **WhatsApp & Gmail App Alert Hub:**
+  - **WhatsApp Watcher:** Reads WhatsApp Desktop's WebView2 UIA tree non-intrusively (works even when closed to the tray, skips WhatsApp-muted chats and outgoing `"You:"` previews, and tracks clock-timestamp + preview changes) alongside Windows `UserNotificationListener` support.
+  - **Gmail Watcher:** Persistent IMAP SSL connection tracking arrivals strictly by `UID` (every `5s`, catches both unread and fast-read mail without choking on attachments) plus optional Google Gmail OAuth (`gmail.readonly`).
+  - **VIP, Mute & Keyword Rules:** Built-in priority tagging for OTPs, verification codes, security alerts, and interviews, plus custom `vip`, `mute`, and `keyword` rules via UI or voice (`"mute whatsapp alerts from college group"`).
+- **Reliable Multi-Channel Reminders:**
+  - Handles natural phrasing in any word order (`"remind me at 10:10 am about going outside"`, `"remind me in 15 minutes to stretch"`, `"tomorrow morning"`).
+  - Delivers alerts simultaneously via **Dynamic Island pop-up**, **Overlay & Full Console banners**, **System Tray balloons**, gentle **system chime**, and **Windows 11 reminder toasts** — so you never miss an alert even when Windows notifications/DND are muted.
+- **Screen Understanding & UI Element Clicking:**
+  - `read_screen` masks Peter Pool's own overlay windows before capture, preserves visible window surroundings, and returns clean plain text.
+  - `click_screen_element` finds and clicks UI buttons/tabs/top-bar links via Windows UIA with Gemini Vision `[0..1000]` coordinate grounding fallback.
+
+---
+
 ## How It Benefits Others
 
-- **Low-spec & battery-friendly:** Designed to run cleanly on everyday 8 GB RAM laptops with no dedicated GPU.
-- **Drop-in `.env` BYOK (Bring Your Own Key / Model):** Anyone can clone the repo, add their own free-tier **Groq** / **Google AI Studio** keys in `.env` (or leave keys blank and point `MOBILE_LLM_URL` to Ollama, LM Studio, or an Android Termux `llama.cpp` server).
-- **Automatic multi-key failover:** Supports rotating across multiple backup keys (`GROQ_API_KEY`, `GROQ_API_KEY_2`, `GROQ_API_KEY_3`, and `GOOGLE_AI_STUDIO_API_KEY` / `2` / `3`) before seamlessly falling back to local inference.
+- **Low-spec & battery-friendly:** ~652 MB total footprint with zero local GPU/VRAM requirement.
+- **Drop-in `.env` BYOK (Bring Your Own Key / Model):** Clone the repo, add your own free-tier **Groq** / **Google AI Studio** keys and optional **Gmail App Password** in `.env` (or leave cloud keys blank and point `MOBILE_LLM_URL` to Ollama, LM Studio, or an Android Termux `llama.cpp` server).
+- **Automatic multi-key failover:** Rotates seamlessly across multiple backup keys (`GROQ_API_KEY`, `GROQ_API_KEY_2`, `GROQ_API_KEY_3`, and `GOOGLE_AI_STUDIO_API_KEY` / `2` / `3`) before falling back to local inference.
 - **Safety boundaries by design:** Blocked system binaries (`cmd.exe`, `powershell.exe`, `regedit.exe`, `diskpart.exe`), write-sandboxed workspaces (`ALLOWED_DIRECTORIES`), verified WhatsApp contact matching (won't silently message groups or non-existent contacts), and explicit user confirmation before destructive actions like deleting sent WhatsApp messages.
 
 ---
@@ -61,23 +105,25 @@ Session history sidebar, live multi-agent step stream, **Workspace** drawer (**R
 
 | Goal | Example Voice / Text Command |
 | :--- | :--- |
+| **App Alert Hub** | `"check my alerts"`, `"any new whatsapp alerts?"`, `"mute gmail alerts from newsletter"`, `"mark all alerts read"` |
 | **Apps & Browsers** | `"open brave"`, `"open youtube.com in brave"`, `"open chrome"` → `"Mclovin"` |
 | **Local Folders & Movies** | `"go to videos folder"`, `"play hail mary movie from the videos folder"` |
-| **Spotify & YouTube** | `"play blinding lights on spotify"`, `"search youtube for tanmay bhat"` → `"play the video"` |
+| **Spotify & YouTube** | `"play runaway"`, `"play linus tech tips video in youtube on brave"` |
 | **WhatsApp Automation** | `"message abid saying hi on whatsapp"`, `"select message saying hi"`, `"delete my last message on whatsapp"` |
-| **Screen Understanding** | `"what's on my screen?"`, `"read the screen and tell me what this error says"` |
+| **Screen Understanding** | `"what's on my screen?"`, `"click open auctions in the top bar"` |
 | **Files & Multi-Agent Notes** | `"open notepad and write a summary of Kakarot"`, `"create folder AI Projects"` |
-| **Reminders & Memory** | `"remind me to study Python at 7 PM"`, `"remember that I prefer Python"` |
+| **Reminders & Memory** | `"remind me at 7 PM about studying Python"`, `"remember that I prefer Python"` |
 | **System & Media Keys** | `"what time is it and how is my battery?"`, `"pause it"`, `"volume up"`, `"take a screenshot"` |
 
 ---
 
-## All 33 Built-In Functions
+## All 37 Built-In Functions
 
-Peter Pool exposes **33 validated desktop tools** in [`backend/tools/registry.py`](backend/tools/registry.py):
+Peter Pool exposes **37 validated desktop tools** in [`backend/tools/registry.py`](backend/tools/registry.py):
 
-| Category | Tools (`33` total) |
+| Category | Tools (`37` total) |
 | :--- | :--- |
+| **App Alert Hub (4)** | `list_alerts`, `check_alerts_now`, `add_alert_rule`, `mark_alerts_read` |
 | **Applications & Profiles (4)** | `open_application`, `open_chrome_profile`, `close_application`, `list_known_apps` |
 | **Web & Streaming Media (3)** | `open_url`, `web_search`, `play_youtube` |
 | **Spotify & WhatsApp (4)** | `play_spotify`, `send_whatsapp_message`, `select_whatsapp_message`, `delete_whatsapp_message` |
@@ -100,17 +146,19 @@ flowchart TD
     Researcher --> Router["ModelRouter (Note 9 Termux / PC Local / Groq / Gemini + Key Failover)"]
     Router --> Planner["PlannerAgent (Structured JSON ActionPlan)"]
     Planner --> Writer["WriterAgent (Grounded Note/Document Composition)"]
-    Writer --> Executor["ToolExecutor (33 Validated Python + Windows UIA Tools)"]
-    API --> DB["SQLite (data/agent.db: Conversations, Memories, Tasks, Reminders)"]
-    DB --> Scheduler["APScheduler Background Windows Notification Loop"]
+    Writer --> Executor["ToolExecutor (37 Validated Python + Windows UIA Tools)"]
+    API --> DB["SQLite (data/agent.db: Conversations, Memories, Tasks, Reminders, Alerts & Rules)"]
+    DB --> Scheduler["ReminderScheduler (5s) + AlertManager (WhatsApp UIA / Gmail IMAP / WinToast)"]
+    Scheduler --> UI
 ```
 
 ### Tech Stack
-- **Desktop UI:** React 19, TypeScript, Vite, Tailwind CSS, Motion (`motion/react`), React Bits components (`Aurora`, `BlurText`, `SpecularButton`), Uiverse animated mic toggle, Edge **WebView2** (`pywebview` + WinForms Container Transform morphing), and a native Win32 layered per-pixel alpha **Dynamic Island** (`dynamic_island_win32.py`).
+- **Desktop UI:** React 19, TypeScript, Vite, Tailwind CSS, Motion (`motion/react`), React Bits components (`Aurora`, `BlurText`, `SpecularButton`), Uiverse animated mic toggle, Edge **WebView2** (`pywebview` + WinForms), and a native Win32 layered per-pixel alpha **Dynamic Island** (`dynamic_island_win32.py`).
 - **Backend & Orchestration:** **FastAPI** + Uvicorn streaming Server-Sent Events (`POST /agent/stream`) for real-time stage and tool-step updates across `Triage`, `Researcher`, `Planner`, `Writer`, and `Executor`.
 - **Voice Pipeline:** `sounddevice` 16 kHz capture, adaptive RMS **Voice Activity Detection** (auto-stops after ~0.95s of trailing silence), live partial streaming transcription every ~0.85s, **Groq `whisper-large-v3-turbo`** with Chrome-profile & app vocabulary hints, and local `faster-whisper` (`tiny.en` / `int8`) offline fallback.
-- **Windows Automation:** Direct Win32 `SendInput`, `UIAutomationCore.dll` via `comtypes` (with WebView2 COM retry resilience), `psutil`, Pillow screen grab, and **Gemini Vision** (`read_screen`) for visual screen understanding.
-- **Persistence & Scheduling:** Zero-server **SQLite** (`data/agent.db`) for multi-turn chat sessions, durable preferences/facts, task execution logs, and **APScheduler** for due reminder toast notifications.
+- **Alert Hub & Watchers:** Persistent Gmail IMAP SSL (`imaplib` UID polling + OAuth support), WhatsApp WebView2 UIA scanner + Windows `UserNotificationListener` (`WinToastWatcher`), VIP/Mute/Keyword rules, and live Dynamic Island + Tray + WebView2 banners.
+- **Windows Automation:** Direct Win32 `SendInput`, `UIAutomationCore.dll` via `comtypes` (with WebView2 COM retry resilience), `psutil`, Pillow screen grab, and **Gemini Vision** (`read_screen` / `click_screen_element`) for visual screen understanding.
+- **Persistence & Scheduling:** Zero-server **SQLite** (`data/agent.db`) for multi-turn chat sessions, durable preferences/facts, task execution logs, reminders, alerts, and rules.
 
 ---
 
@@ -150,9 +198,9 @@ pythonw launch_peter_pool.pyw
 
 ---
 
-### Choosing Your AI Brain (`.env`)
+### Configuring AI Brains & App Alerts (`.env`)
 
-You can switch freely inside the UI (**Note 9 / Groq / Gemini**) or run completely offline:
+You can switch brains freely inside the UI (**Note 9 / Groq / Gemini**) or run completely offline:
 
 1. **Cloud API Keys (Fastest, Recommended):**
    Add keys from [Groq Console](https://console.groq.com/) and/or [Google AI Studio](https://aistudio.google.com/) in `.env`:
@@ -162,16 +210,24 @@ You can switch freely inside the UI (**Note 9 / Groq / Gemini**) or run complete
    GROQ_API_KEY_3=optional_third_groq_key
    GOOGLE_AI_STUDIO_API_KEY=your_gemini_key
    ```
-   *(Google AI Studio keys also power `read_screen` visual screen understanding.)*
+   *(Google AI Studio keys also power `read_screen` visual screen understanding and vision coordinate clicking.)*
 
-2. **Local Model on the *Same PC* (Optional, 100% Offline):**
+2. **Gmail & WhatsApp Alerts (Optional):**
+   - **WhatsApp:** Works automatically whenever WhatsApp Desktop is running (turn **Windows Settings → System → Notifications** ON if you want instant alerts while WhatsApp is closed in the tray).
+   - **Gmail:** Add your Gmail address and a 16-character [Google App Password](https://myaccount.google.com/apppasswords) either in **Workspace → Alerts → Watchers** or in `.env`:
+     ```env
+     GMAIL_EMAIL=you@gmail.com
+     GMAIL_APP_PASSWORD=your_16_char_app_password
+     ```
+
+3. **Local Model on the *Same PC* (Optional, 100% Offline):**
    Run **Ollama**, **LM Studio**, or `llama-server` on your laptop and point `MOBILE_LLM_URL` to localhost:
    ```env
    MOBILE_LLM_URL=http://127.0.0.1:11434/v1
    MOBILE_LLM_MODEL=qwen2.5:3b
    ```
 
-3. **Android Phone Inference Server via Termux (Optional):**
+4. **Android Phone Inference Server via Termux (Optional):**
    On your Android phone in Termux (`llama.cpp`):
    ```bash
    termux-wake-lock
@@ -184,7 +240,7 @@ You can switch freely inside the UI (**Note 9 / Groq / Gemini**) or run complete
 ---
 
 ### System Tray & Closing Behavior
-- Clicking the **`×` (Close)** button in the Dynamic Island, Overlay, or Full UI minimizes Peter Pool cleanly into the **Windows System Tray** so `Ctrl+Shift+Space`, instant voice activation, and background reminder notifications stay alive.
+- Clicking the **`×` (Close)** button in the Dynamic Island, Overlay, or Full UI minimizes Peter Pool cleanly into the **Windows System Tray** so `Ctrl+Shift+Space`, instant voice activation, background WhatsApp/Gmail watchers, and reminder alerts stay alive.
 - To exit both the UI and background `uvicorn` server completely, right-click the **Peter Pool** icon in the Windows System Tray and click **Quit Peter Pool**.
 
 ### Running Tests

@@ -99,6 +99,40 @@ def _format_step_reply(steps: list[StepResult]) -> str:
                 if out.get("cancelled")
                 else f"No pending reminder #{out.get('id')} found."
             )
+        elif step.tool == "list_alerts":
+            items = out.get("alerts", [])
+            if not items:
+                src = out.get("source", "all")
+                parts.append(
+                    "No unread WhatsApp or Gmail alerts."
+                    if src == "all"
+                    else f"No unread {src} alerts."
+                )
+            else:
+                lines = [
+                    f"- [{a['source'].upper()}] {a.get('sender') or a['source']}: {a['title']}"
+                    for a in items[:6]
+                ]
+                parts.append(f"Unread alerts ({len(items)}):\n" + "\n".join(lines))
+        elif step.tool == "check_alerts_now":
+            items = out.get("alerts", [])
+            new_cnt = int(out.get("new_count") or 0)
+            if not items:
+                parts.append("Checked WhatsApp & Gmail — no unread alerts right now.")
+            else:
+                lines = [
+                    f"- [{a['source'].upper()}] {a.get('sender') or a['source']}: {a['title']}"
+                    for a in items[:6]
+                ]
+                prefix = f"Found {new_cnt} new alert(s). " if new_cnt else ""
+                parts.append(f"{prefix}Unread alerts ({len(items)}):\n" + "\n".join(lines))
+        elif step.tool == "add_alert_rule":
+            rule = out.get("rule", {})
+            parts.append(
+                f"Saved {rule.get('rule_type')} rule for {rule.get('source')}: '{rule.get('pattern')}'."
+            )
+        elif step.tool == "mark_alerts_read":
+            parts.append(f"Marked {out.get('marked_read', 0)} alert(s) as read.")
         elif step.tool == "list_known_apps":
             builtin = out.get("builtin", [])
             start_menu = out.get("start_menu", [])
@@ -211,6 +245,7 @@ class AgentController:
         self._active_chrome_profiles: dict[int, str] = {}
         self._active_browsers: dict[int, str] = {}
         self._active_folders: dict[int, str] = {}
+        self._active_screen_windows: dict[int, str] = {}
         self._pending_confirmations: dict[int, ActionCall] = {}
 
     def _refine_media_query(self, query: str, platform: str) -> str:
@@ -335,9 +370,9 @@ class AgentController:
                     actions=[ActionCall(tool="media_control", arguments=args)],
                 )
 
-        # 3. Screenshot, screen reading & clipboard
+        # 3. Screenshot, screen reading & UI clicking
         if re.fullmatch(
-            r"(?:please\s+)?(?:read|understand|describe|explain|inspect|check|what(?:'s| is)\s+on)\s+(?:my\s+|the\s+)?screen(?:\s*(?:right\s+now|please))?\??",
+            r"(?:please\s+)?(?:read|understand|describe|explain|inspect|check|what(?:'s| is)\s+(?:on|in))\s+(?:my\s+|the\s+)?screen(?:\s*(?:right\s+now|please))?\??",
             lower,
         ) or re.fullmatch(
             r"(?:please\s+)?(?:look\s+at|read)\s+(?:my\s+|the\s+)?screen\s+(?:and\s+)?(?:tell\s+me\s+)?(.+)",
@@ -347,6 +382,23 @@ class AgentController:
                 intent="execute_task",
                 actions=[ActionCall(tool="read_screen", arguments={"question": text})],
             )
+        click_match = re.fullmatch(
+            r"(?:please\s+)?(?:click|press|tap)(?:\s+on)?\s+(?:the\s+)?(.+?)[.!?]?",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if click_match and " and " not in lower:
+            target_lbl = click_match.group(1).strip()
+            hotkey_words = {"enter", "tab", "esc", "escape", "space"}
+            if (
+                target_lbl.lower() not in hotkey_words
+                and target_lbl.lower() not in ("it", "that", "this")
+                and not target_lbl.lower().startswith(("ctrl+", "alt+", "shift+"))
+            ):
+                return AgentPlan(
+                    intent="execute_task",
+                    actions=[ActionCall(tool="click_screen_element", arguments={"label": target_lbl})],
+                )
         if re.fullmatch(r"(?:please\s+)?(?:take\s+a\s+|capture\s+)?screenshot[.!?]?", lower):
             return AgentPlan(
                 intent="execute_task",
@@ -722,6 +774,66 @@ class AgentController:
                 actions=[ActionCall(tool="list_reminders", arguments={})],
             )
 
+        if re.fullmatch(
+            r"(?:check|show|list|any(?:\s+new)?|what(?:\s+are|\s+did\s+i\s+get)?)\s+(?:my\s+|new\s+|unread\s+)?(?:(whatsapp|gmail)\s+)?(?:alerts|notifications|unread\s+(?:messages|emails))\??"
+            r"|(?:any\s+new\s+(whatsapp|gmail)\s+(?:messages|emails|alerts|notifications)\??)",
+            lower,
+        ):
+            src_match = re.search(r"\b(whatsapp|gmail)\b", lower)
+            src = src_match.group(1) if src_match else None
+            tool_name = "check_alerts_now" if ("check" in lower or "new" in lower) else "list_alerts"
+            args = {"source": src} if src else {}
+            return AgentPlan(
+                intent="execute_task",
+                actions=[ActionCall(tool=tool_name, arguments=args)],
+            )
+
+        if re.fullmatch(r"(?:mark\s+all\s+(?:(whatsapp|gmail)\s+)?alerts\s+(?:as\s+)?read|clear\s+(?:all\s+)?alerts)[.!?]?", lower):
+            src_match = re.search(r"\b(whatsapp|gmail)\b", lower)
+            args = {"source": src_match.group(1)} if src_match else {}
+            return AgentPlan(
+                intent="execute_task",
+                actions=[ActionCall(tool="mark_alerts_read", arguments=args)],
+            )
+
+        mute_rule_match = re.fullmatch(
+            r"(?:mute|ignore|silence)\s+(?:(whatsapp|gmail)\s+)?(?:alerts|notifications|emails|messages)?\s*(?:from|about|containing)?\s*(.+?)[.!?]?",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if mute_rule_match and ("alert" in lower or "notification" in lower or "whatsapp" in lower or "gmail" in lower or "email" in lower):
+            src = (mute_rule_match.group(1) or "all").lower()
+            pat = re.sub(r"^(?:alerts|notifications|emails|messages)\s*(?:from|about)?\s*", "", mute_rule_match.group(2), flags=re.IGNORECASE).strip()
+            if pat:
+                return AgentPlan(
+                    intent="execute_task",
+                    actions=[
+                        ActionCall(
+                            tool="add_alert_rule",
+                            arguments={"source": src, "rule_type": "mute", "pattern": pat},
+                        )
+                    ],
+                )
+
+        vip_rule_match = re.fullmatch(
+            r"(?:always\s+alert\s+me|prioritize\s+alerts)\s+(?:for|from|about)\s+(?:(whatsapp|gmail)\s+)?(.+?)[.!?]?",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if vip_rule_match:
+            src = (vip_rule_match.group(1) or "all").lower()
+            pat = vip_rule_match.group(2).strip()
+            if pat:
+                return AgentPlan(
+                    intent="execute_task",
+                    actions=[
+                        ActionCall(
+                            tool="add_alert_rule",
+                            arguments={"source": src, "rule_type": "vip", "pattern": pat},
+                        )
+                    ],
+                )
+
         mem_match = re.fullmatch(
             r"(?:please\s+)?remember\s+(?:that\s+)?(.{3,200})[.!?]?",
             text,
@@ -741,9 +853,23 @@ class AgentController:
             text,
             flags=re.IGNORECASE,
         )
-        if rem_match and " and " not in lower:
-            title = rem_match.group(1).strip()
-            raw_when = re.sub(r"^at\s+", "", rem_match.group(2).strip(), flags=re.IGNORECASE)
+        rem_when_first = (
+            None
+            if rem_match
+            else re.fullmatch(
+                r"(?:please\s+)?remind\s+me\s+((?:in\s+\d+\s+\w+)|(?:at\s+.+?)|(?:(?:tomorrow|today)(?:\s+(?:at\s+)?\S+(?:\s*(?:am|pm))?)?))\s+(?:to|about|for)\s+(.{2,200})[.!?]?",
+                text,
+                flags=re.IGNORECASE,
+            )
+        )
+        if (rem_match or rem_when_first) and " and " not in lower:
+            if rem_match:
+                title = rem_match.group(1).strip()
+                raw_when = re.sub(r"^at\s+", "", rem_match.group(2).strip(), flags=re.IGNORECASE)
+            else:
+                assert rem_when_first is not None
+                raw_when = re.sub(r"^at\s+", "", rem_when_first.group(1).strip(), flags=re.IGNORECASE)
+                title = rem_when_first.group(2).strip()
             try:
                 parse_remind_at(raw_when)
                 return AgentPlan(
@@ -885,6 +1011,14 @@ class AgentController:
                         changed = True
                     if changed:
                         act_to_run = ActionCall(tool=act_to_run.tool, arguments=new_args)
+                elif (
+                    act_to_run.tool == "click_screen_element"
+                    and not act_to_run.arguments.get("window_title")
+                    and self._active_screen_windows.get(conv_id)
+                ):
+                    new_args = dict(act_to_run.arguments)
+                    new_args["window_title"] = self._active_screen_windows[conv_id]
+                    act_to_run = ActionCall(tool=act_to_run.tool, arguments=new_args)
 
                 if self.writer.should_compose(user_message, act_to_run):
                     yield {"type": "stage", "agent": "writer", "message": f"Composing content for {act_to_run.tool}..."}
@@ -932,6 +1066,8 @@ class AgentController:
                         self._active_browsers.pop(conv_id, None)
                 elif s.status == "success" and s.tool == "open_folder" and out.get("path"):
                     self._active_folders[conv_id] = str(out["path"])
+                elif s.status == "success" and s.tool in ("read_screen", "click_screen_element") and out.get("window_title"):
+                    self._active_screen_windows[conv_id] = str(out["window_title"])
                 elif s.status == "success" and out.get("browser"):
                     b_low = str(out["browser"]).lower()
                     if "brave" in b_low:
