@@ -34,15 +34,15 @@ Most desktop AI assistants either force you to run heavy 7B–14B models directl
 
 Because LLM inference is offloaded to your **Note 9** or **Groq / Gemini** APIs (and the UI uses Windows' built-in **Edge WebView2** + a native Win32 layered capsule instead of bundling Electron + Chromium), Peter Pool runs comfortably on everyday 8 GB laptops alongside Spotify, Brave/Chrome, and VS Code.
 
-Measured live on Windows 11 (`Task Manager` / `WorkingSetSize`):
+Measured live in Windows 11 **Task Manager** (Private Working Set):
 
-| Component | Measured RAM | Role |
+| Component | Task Manager RAM | Role |
 | :--- | :---: | :--- |
-| **FastAPI Backend (`python.exe` / Uvicorn)** | **~105 MB** | 37 tools, SQLite memory, Reminder Scheduler, WhatsApp & Gmail Alert Watchers |
-| **Desktop HUD + Dynamic Island (`pythonw.exe`)** | **~185 MB** | Native Win32 per-pixel alpha Dynamic Island, System Tray, `Ctrl+Shift+Space` hotkey, mic capture |
-| **Edge WebView2 UI (`msedgewebview2.exe`)** | **~362 MB** | Hardware-accelerated React Overlay & Full Console UI |
+| **FastAPI Backend (`python.exe` / Uvicorn)** | **~66 MB** | 37 tools, SQLite memory, Reminder Scheduler, WhatsApp & Gmail Alert Watchers |
+| **Desktop HUD + Dynamic Island (`pythonw.exe`)** | **~121 MB** | Native Win32 per-pixel alpha Dynamic Island, System Tray, `Ctrl+Shift+Space` hotkey, mic capture |
+| **Edge WebView2 UI (`WebView2: Peter Pool`)** | **~94 MB** | Hardware-accelerated React Overlay & Full Console UI |
 | **Local LLM on Laptop** | **0 MB RAM / 0 MB VRAM** | Offloaded to Samsung Note 9 (`llama.cpp`) or cloud (**Groq / Gemini**) |
-| **Total Active Footprint** | **~652 MB** | Full desktop assistant running continuously with live voice, alerts & UI |
+| **Total Active Footprint** | **~281 MB** | Full desktop assistant running continuously (less than Brave Browser) |
 
 > **Fast-path savings:** Common commands (`"open spotify"`, `"play runaway"`, `"check my alerts"`, `"what time is it?"`, `"remind me at 7 PM"`) bypass the LLM completely (`local · fast-path`), taking near-zero CPU and zero API tokens.
 
@@ -94,7 +94,7 @@ Session history sidebar, live multi-agent step stream, **Workspace** drawer (**A
 
 ## How It Benefits Others
 
-- **Low-spec & battery-friendly:** ~652 MB total footprint with zero local GPU/VRAM requirement.
+- **Low-spec & battery-friendly:** ~281 MB total Task Manager RAM with zero local GPU/VRAM requirement.
 - **Drop-in `.env` BYOK (Bring Your Own Key / Model):** Clone the repo, add your own free-tier **Groq** / **Google AI Studio** keys and optional **Gmail App Password** in `.env` (or leave cloud keys blank and point `MOBILE_LLM_URL` to Ollama, LM Studio, or an Android Termux `llama.cpp` server).
 - **Automatic multi-key failover:** Rotates seamlessly across multiple backup keys (`GROQ_API_KEY`, `GROQ_API_KEY_2`, `GROQ_API_KEY_3`, and `GOOGLE_AI_STUDIO_API_KEY` / `2` / `3`) before falling back to local inference.
 - **Safety boundaries by design:** Blocked system binaries (`cmd.exe`, `powershell.exe`, `regedit.exe`, `diskpart.exe`), write-sandboxed workspaces (`ALLOWED_DIRECTORIES`), verified WhatsApp contact matching (won't silently message groups or non-existent contacts), and explicit user confirmation before destructive actions like deleting sent WhatsApp messages.
