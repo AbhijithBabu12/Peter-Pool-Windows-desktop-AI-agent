@@ -76,6 +76,7 @@ class AlertManager:
                 self.gmail_watcher.poll(
                     cfg["gmail_email"],
                     cfg["gmail_app_password"],
+                    primary_only=cfg["gmail_primary_only"],
                 )
             )
 
@@ -98,6 +99,7 @@ class AlertManager:
             },
             "gmail": {
                 "enabled": cfg["gmail_enabled"],
+                "primary_only": cfg["gmail_primary_only"],
                 **gmail_stat,
             },
             "win_toast": {

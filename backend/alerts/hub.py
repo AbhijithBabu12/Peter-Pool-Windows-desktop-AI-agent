@@ -73,6 +73,7 @@ class AlertHub:
         return {
             "whatsapp_enabled": _bool("whatsapp_enabled", self.settings.whatsapp_alerts_enabled),
             "gmail_enabled": _bool("gmail_enabled", self.settings.gmail_alerts_enabled),
+            "gmail_primary_only": _bool("gmail_primary_only", self.settings.gmail_primary_only),
             "win_toast_enabled": _bool("win_toast_enabled", self.settings.win_toast_alerts_enabled),
             "gmail_email": gmail_email,
             "gmail_app_password": gmail_password,

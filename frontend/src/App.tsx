@@ -131,6 +131,18 @@ interface PyWebViewBridge {
   hide_to_tray?: () => void;
   minimize_window?: () => void;
   toggle_native_voice?: () => Promise<{ recording?: boolean; error?: string }>;
+  speak_native?: (
+    text: string,
+    msgId?: string,
+  ) => Promise<{ speaking?: boolean; msg_id?: string | null; error?: string }>;
+  stop_speaking_native?: () => Promise<{ speaking?: boolean }>;
+  set_voice_output_pref?: (enabled: boolean) => Promise<{ voice_output?: boolean }>;
+  toggle_wake_word?: () => Promise<{ wake_enabled?: boolean; error?: string }>;
+  get_voice_prefs?: () => Promise<{
+    wake_enabled?: boolean;
+    tts_voice?: string;
+    wake_error?: string;
+  }>;
 }
 
 function getBridge(): PyWebViewBridge | null {
@@ -462,6 +474,8 @@ export function App() {
   const [messages, setMessages] = useState<UiMessage[]>([]);
   const [input, setInput] = useState('');
   const [running, setRunning] = useState(false);
+  const [voiceProcessing, setVoiceProcessing] = useState(false);
+  const [voiceStageMsg, setVoiceStageMsg] = useState('');
   const [liveStage, setLiveStage] = useState<{ agent: string; message: string } | null>(null);
   const [liveReply, setLiveReply] = useState('');
   const [liveModelUsed, setLiveModelUsed] = useState('');
@@ -489,6 +503,7 @@ export function App() {
   const [tasks, setTasks] = useState<TaskItem[]>([]);
 
   const [voiceOutput, setVoiceOutput] = useState(false);
+  const [wakeEnabled, setWakeEnabled] = useState(false);
   const [speakingId, setSpeakingId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [listening, setListening] = useState(false);
@@ -496,6 +511,9 @@ export function App() {
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
+  const ttsAudioUrlRef = useRef<string | null>(null);
+  const ttsAbortRef = useRef<AbortController | null>(null);
   const hudInputRef = useRef<HTMLInputElement>(null);
   const hudRootRef = useRef<HTMLDivElement>(null);
 
@@ -509,33 +527,123 @@ export function App() {
   const feedBottomRef = useRef<HTMLDivElement>(null);
 
   const stopSpeaking = useCallback(() => {
+    ttsAbortRef.current?.abort();
+    ttsAbortRef.current = null;
+    if (ttsAudioRef.current) {
+      try {
+        ttsAudioRef.current.pause();
+        ttsAudioRef.current.src = '';
+      } catch {
+        // ignore
+      }
+      ttsAudioRef.current = null;
+    }
+    if (ttsAudioUrlRef.current) {
+      URL.revokeObjectURL(ttsAudioUrlRef.current);
+      ttsAudioUrlRef.current = null;
+    }
+    void getBridge()?.stop_speaking_native?.();
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
     setSpeakingId(null);
   }, []);
 
+  const speakBrowserFallback = useCallback((text: string, msgId: string) => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      setSpeakingId(null);
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.rate = 1.02;
+    utterance.onend = () => {
+      setSpeakingId(prev => (prev === msgId ? null : prev));
+    };
+    utterance.onerror = () => {
+      setSpeakingId(prev => (prev === msgId ? null : prev));
+    };
+    setSpeakingId(msgId);
+    window.speechSynthesis.speak(utterance);
+  }, []);
+
   const speakText = useCallback(
     (text: string, msgId = '__tts__') => {
-      if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+      if (!text.trim()) return;
       if (speakingId === msgId) {
         stopSpeaking();
         return;
       }
-      window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.rate = 1.05;
-      utterance.onend = () => {
-        setSpeakingId(prev => (prev === msgId ? null : prev));
-      };
-      utterance.onerror = () => {
-        setSpeakingId(prev => (prev === msgId ? null : prev));
-      };
+      stopSpeaking();
+
+      const bridge = getBridge();
+      if (bridge?.speak_native) {
+        setSpeakingId(msgId);
+        void bridge
+          .speak_native(text, msgId)
+          .then(res => {
+            if (res && res.speaking === false) {
+              setSpeakingId(prev => (prev === msgId ? null : prev));
+            }
+          })
+          .catch(() => {
+            setSpeakingId(prev => (prev === msgId ? null : prev));
+          });
+        return;
+      }
+
+      const controller = new AbortController();
+      ttsAbortRef.current = controller;
       setSpeakingId(msgId);
-      window.speechSynthesis.speak(utterance);
+      void fetch('/voice/speak', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }),
+        signal: controller.signal,
+      })
+        .then(async resp => {
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          return resp.blob();
+        })
+        .then(blob => {
+          if (controller.signal.aborted) return;
+          const url = URL.createObjectURL(blob);
+          ttsAudioUrlRef.current = url;
+          const audio = new Audio(url);
+          ttsAudioRef.current = audio;
+          audio.onended = () => {
+            URL.revokeObjectURL(url);
+            if (ttsAudioUrlRef.current === url) ttsAudioUrlRef.current = null;
+            if (ttsAudioRef.current === audio) ttsAudioRef.current = null;
+            setSpeakingId(prev => (prev === msgId ? null : prev));
+          };
+          audio.onerror = () => {
+            URL.revokeObjectURL(url);
+            if (ttsAudioUrlRef.current === url) ttsAudioUrlRef.current = null;
+            if (ttsAudioRef.current === audio) ttsAudioRef.current = null;
+            speakBrowserFallback(text, msgId);
+          };
+          return audio.play();
+        })
+        .catch(err => {
+          if (err instanceof DOMException && err.name === 'AbortError') return;
+          speakBrowserFallback(text, msgId);
+        });
     },
-    [speakingId, stopSpeaking],
+    [speakBrowserFallback, speakingId, stopSpeaking],
   );
+
+  const handleToggleWakeWord = useCallback(() => {
+    const bridge = getBridge();
+    if (!bridge?.toggle_wake_word) return;
+    setVoiceError(null);
+    void bridge.toggle_wake_word().then(res => {
+      if (typeof res?.wake_enabled === 'boolean') {
+        setWakeEnabled(res.wake_enabled);
+      }
+      if (res?.error) setVoiceError(res.error);
+    });
+  }, []);
 
   const copyText = useCallback((text: string, id: string) => {
     const finish = () => {
@@ -801,7 +909,18 @@ export function App() {
       window.clearTimeout(settleTimer);
       ro.disconnect();
     };
-  }, [transparentMode, viewMode, running, latestAssistantMsg, voiceError, activeReminderAlerts.length, activeAppAlerts.length]);
+  }, [transparentMode, viewMode, running, voiceProcessing, latestAssistantMsg, voiceError, activeReminderAlerts.length, activeAppAlerts.length]);
+
+  // Sync initial native voice preferences (wake word status) on mount
+  useEffect(() => {
+    const bridge = getBridge();
+    if (!bridge?.get_voice_prefs) return;
+    void bridge.get_voice_prefs().then(prefs => {
+      if (typeof prefs?.wake_enabled === 'boolean') {
+        setWakeEnabled(prefs.wake_enabled);
+      }
+    });
+  }, []);
 
   // Listen for native desktop_hud hooks (mode changes from tray/hotkey & native voice transcripts)
   useEffect(() => {
@@ -809,9 +928,12 @@ export function App() {
       __peterPoolSetMode?: (mode: ViewMode) => void;
       __peterPoolNewChat?: () => void;
       __peterPoolLoadConv?: (cid: number) => void;
-      __peterPoolVoiceTranscript?: (text: string) => void;
+      __peterPoolVoiceTranscript?: (text: string, autoSpeak?: boolean) => void;
       __peterPoolVoicePartial?: (text: string) => void;
       __peterPoolVoiceState?: (active: boolean, err?: string) => void;
+      __peterPoolVoiceProcessing?: (active: boolean, label?: string) => void;
+      __peterPoolSpeakState?: (speaking: boolean, msgId?: string | null) => void;
+      __peterPoolWakeState?: (enabled: boolean, err?: string) => void;
       __peterPoolReminderTriggered?: (item: ReminderNotification) => void;
       __peterPoolAlertTriggered?: (item: AppAlert) => void;
       __peterPoolAbortRun?: () => void;
@@ -835,12 +957,15 @@ export function App() {
       void loadConversation(cid);
       void refreshSidebarData();
     };
-    win.__peterPoolVoiceTranscript = (text: string) => {
+    win.__peterPoolVoiceTranscript = (text: string, autoSpeak?: boolean) => {
       setListening(false);
       setInput('');
       if (text.trim()) {
         setViewMode(v => (v === 'mini' ? 'hud' : v));
-        void handleSend(text.trim());
+        void handleSend(text.trim(), Boolean(autoSpeak));
+      } else {
+        setVoiceProcessing(false);
+        setVoiceStageMsg('');
       }
     };
     win.__peterPoolVoicePartial = (text: string) => {
@@ -848,6 +973,21 @@ export function App() {
     };
     win.__peterPoolVoiceState = (active: boolean, err?: string) => {
       setListening(active);
+      if (err) {
+        setVoiceError(err);
+        setVoiceProcessing(false);
+        setVoiceStageMsg('');
+      }
+    };
+    win.__peterPoolVoiceProcessing = (active: boolean, label?: string) => {
+      setVoiceProcessing(Boolean(active));
+      setVoiceStageMsg(active ? (label || 'Transcribing...') : '');
+    };
+    win.__peterPoolSpeakState = (speaking: boolean, msgId?: string | null) => {
+      setSpeakingId(speaking ? (msgId || '__tts__') : null);
+    };
+    win.__peterPoolWakeState = (enabled: boolean, err?: string) => {
+      setWakeEnabled(Boolean(enabled));
       if (err) setVoiceError(err);
     };
     win.__peterPoolReminderTriggered = (item: ReminderNotification) => {
@@ -876,6 +1016,9 @@ export function App() {
       delete win.__peterPoolVoiceTranscript;
       delete win.__peterPoolVoicePartial;
       delete win.__peterPoolVoiceState;
+      delete win.__peterPoolVoiceProcessing;
+      delete win.__peterPoolSpeakState;
+      delete win.__peterPoolWakeState;
       delete win.__peterPoolReminderTriggered;
       delete win.__peterPoolAlertTriggered;
       delete win.__peterPoolAbortRun;
@@ -988,6 +1131,8 @@ export function App() {
       setListening(false);
     }
     setRunning(false);
+    setVoiceProcessing(false);
+    setVoiceStageMsg('');
     setLiveStage(null);
     setLiveReply('');
     setLiveModelUsed('');
@@ -1029,7 +1174,7 @@ export function App() {
   };
 
   const handleSend = useCallback(
-    async (promptOverride?: string) => {
+    async (promptOverride?: string, forceSpeak = false) => {
       const text = (promptOverride ?? input).trim();
       if (!text || running) return;
 
@@ -1040,6 +1185,8 @@ export function App() {
         ...prev,
         { id: `u-${Date.now()}`, role: 'user', content: text },
       ]);
+      setVoiceProcessing(false);
+      setVoiceStageMsg('');
       setRunning(true);
       setLiveStage({ agent: 'triage', message: 'Routing...' });
       setLiveReply('');
@@ -1078,7 +1225,7 @@ export function App() {
             savedMemory: res.saved_memory,
           },
         ]);
-        if (voiceOutput && res.reply) {
+        if ((voiceOutput || forceSpeak) && res.reply) {
           speakText(res.reply, `auto-${Date.now()}`);
         }
         void refreshSidebarData();
@@ -1221,7 +1368,10 @@ export function App() {
     }
   };
 
-  const handleToggleWatcher = async (field: 'whatsapp_enabled' | 'gmail_enabled', nextVal: boolean) => {
+  const handleToggleWatcher = async (
+    field: 'whatsapp_enabled' | 'gmail_enabled' | 'gmail_primary_only',
+    nextVal: boolean,
+  ) => {
     setSavingWatchers(true);
     setPanelError(null);
     try {
@@ -1636,38 +1786,6 @@ export function App() {
               )}
 
               <div className="px-5 pb-3 pt-3">
-                <div className="mb-2.5 flex items-center justify-center">
-                  <SpecularButton
-                    staticOnly
-                    size="sm"
-                    radius={999}
-                    tint={running || listening ? '#dc2626' : '#ffffff'}
-                    tintOpacity={running || listening ? 0.5 : 0.06}
-                    textColor="#f5f5f5"
-                    lineColor="#ffffff"
-                    baseColor={running || listening ? '#ef4444' : '#525252'}
-                    className="h-9 px-5 text-xs"
-                    onClick={running ? handleStopRunning : toggleVoiceInput}
-                  >
-                    {running ? (
-                      <>
-                        <Square className="h-3.5 w-3.5 fill-current" />
-                        <span>Stop Task</span>
-                      </>
-                    ) : listening ? (
-                      <>
-                        <MicToggle active size={14} color="#ffffff" />
-                        <span>Listening...</span>
-                      </>
-                    ) : (
-                      <>
-                        <MicToggle active={false} size={14} color="#f5f5f5" />
-                        <span>Ask Peter Pool</span>
-                      </>
-                    )}
-                  </SpecularButton>
-                </div>
-
                 <form
                   onSubmit={e => {
                     e.preventDefault();
@@ -1683,13 +1801,15 @@ export function App() {
                     placeholder={
                       listening
                         ? 'Listening... stops automatically when you pause'
-                        : 'Command, open app, play video, or ask...'
+                        : voiceProcessing
+                          ? voiceStageMsg || 'Processing voice prompt...'
+                          : 'Command, open app, play video, or ask...'
                     }
                     className="h-9 min-w-0 flex-1 bg-transparent text-sm text-white placeholder-neutral-500 focus:outline-none"
                   />
                   <SpecularSendButton
                     compact
-                    running={running}
+                    running={running || voiceProcessing}
                     canSend={Boolean(input.trim())}
                     onStop={handleStopRunning}
                   />
@@ -1700,9 +1820,15 @@ export function App() {
                 )}
               </div>
 
-              {/* Hairline Divider + 4-Action Dark Monochrome Dock */}
+              {/* Hairline Divider + Bottom Monochrome Dock */}
               <div className="border-t border-white/[0.08] bg-[#101010] px-4 py-2">
-                <div className="grid grid-cols-4 gap-2">
+                <div
+                  className={`grid gap-2 ${
+                    transparentMode && Boolean(getBridge()?.toggle_wake_word)
+                      ? 'grid-cols-5'
+                      : 'grid-cols-4'
+                  }`}
+                >
                   <button
                     type="button"
                     onClick={() => hudInputRef.current?.focus()}
@@ -1725,6 +1851,28 @@ export function App() {
                     <span className="text-[11px] font-medium">Voice</span>
                   </button>
 
+                  {transparentMode && Boolean(getBridge()?.toggle_wake_word) && (
+                    <button
+                      type="button"
+                      onClick={handleToggleWakeWord}
+                      title="Toggle hands-free wake word ('Hey Peter' / 'Hey Jarvis')"
+                      className={`btn-interactive flex flex-col items-center gap-1 rounded-2xl py-2 ${
+                        wakeEnabled
+                          ? 'text-emerald-300 hover:bg-emerald-500/10'
+                          : 'text-neutral-400 hover:bg-white/[0.07] hover:text-white'
+                      }`}
+                    >
+                      <span className="flex h-4 w-4 items-center justify-center">
+                        <span
+                          className={`h-2 w-2 rounded-full ${
+                            wakeEnabled ? 'bg-emerald-400' : 'bg-neutral-500'
+                          }`}
+                        />
+                      </span>
+                      <span className="text-[11px] font-medium">Hey Peter</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={handleNewChat}
@@ -1745,15 +1893,15 @@ export function App() {
                 </div>
               </div>
               {/* Unified Status / Reply Section inside exact HUD bounds */}
-              {running && (
+              {(running || voiceProcessing) && (
                 <div className="max-h-[210px] overflow-y-auto border-t border-white/[0.08] bg-[#111111] px-4 py-2.5 text-xs text-neutral-200">
                   <div className="flex min-w-0 items-center gap-2">
                     <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-emerald-400" />
                     <span className="shrink-0 rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-neutral-200">
-                      {liveStage?.agent ?? 'agent'}
+                      {liveStage?.agent ?? (voiceProcessing ? 'voice' : 'agent')}
                     </span>
                     <span className="truncate text-neutral-300">
-                      {liveModelUsed || liveStage?.message || 'Running...'}
+                      {liveModelUsed || liveStage?.message || voiceStageMsg || 'Running...'}
                     </span>
                   </div>
                   {liveReply && (
@@ -1765,7 +1913,7 @@ export function App() {
                 </div>
               )}
 
-              {latestAssistantMsg && !running && (
+              {latestAssistantMsg && !running && !voiceProcessing && (
                 <div
                   className={`max-h-[210px] overflow-y-auto border-t border-white/[0.08] bg-[#0f0f0f] px-4 py-3 text-neutral-100 ${
                     latestAssistantMsg.error ? 'bg-red-950/30' : ''
@@ -1995,11 +2143,31 @@ export function App() {
                       <span>Stop Voice</span>
                     </button>
                   )}
+                  {transparentMode && Boolean(getBridge()?.toggle_wake_word) && (
+                    <button
+                      type="button"
+                      onClick={handleToggleWakeWord}
+                      title="Toggle hands-free wake word ('Hey Peter' / 'Hey Jarvis')"
+                      className={`btn-interactive flex items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-xs font-medium ${
+                        wakeEnabled
+                          ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+                          : 'border-white/[0.07] bg-[#161616] text-neutral-400 hover:border-white/[0.18] hover:text-white'
+                      }`}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          wakeEnabled ? 'bg-emerald-400' : 'bg-neutral-500'
+                        }`}
+                      />
+                      <span className="hidden sm:inline">Hey Peter</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
                       const next = !voiceOutput;
                       setVoiceOutput(next);
+                      void getBridge()?.set_voice_output_pref?.(next);
                       if (!next) stopSpeaking();
                     }}
                     title="Toggle spoken voice replies"
@@ -2310,16 +2478,16 @@ export function App() {
                       </div>
                     ))}
 
-                    {running && (
+                    {(running || voiceProcessing) && (
                       <div className="ui-enter space-y-2 rounded-2xl border border-white/[0.07] bg-[#161616] px-4 py-3 text-xs">
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex items-center gap-2">
                             <RefreshCw className="h-3.5 w-3.5 animate-spin text-white" />
                             <span className="rounded bg-white/[0.08] px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-neutral-200">
-                              {liveStage?.agent ?? 'agent'}
+                              {liveStage?.agent ?? (voiceProcessing ? 'voice' : 'agent')}
                             </span>
                             <span className="text-neutral-400">
-                              {liveStage?.message ?? 'Running...'}
+                              {liveStage?.message ?? (voiceStageMsg || 'Running...')}
                             </span>
                           </div>
                           <button
@@ -2405,7 +2573,7 @@ export function App() {
                     />
 
                     <SpecularSendButton
-                      running={running}
+                      running={running || voiceProcessing}
                       canSend={Boolean(input.trim())}
                       onStop={handleStopRunning}
                     />
@@ -2697,6 +2865,29 @@ export function App() {
                             }`}
                           >
                             {watcherStatus?.gmail.enabled ? 'On' : 'Off'}
+                          </button>
+                        </div>
+
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-neutral-400">
+                            Gmail Filter ({(watcherStatus?.gmail.primary_only ?? true) ? 'Primary only' : 'All Inbox'})
+                          </span>
+                          <button
+                            type="button"
+                            disabled={savingWatchers}
+                            onClick={() =>
+                              void handleToggleWatcher(
+                                'gmail_primary_only',
+                                !(watcherStatus?.gmail.primary_only ?? true),
+                              )
+                            }
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                              (watcherStatus?.gmail.primary_only ?? true)
+                                ? 'bg-emerald-500/20 text-emerald-300'
+                                : 'bg-white/10 text-neutral-400'
+                            }`}
+                          >
+                            {(watcherStatus?.gmail.primary_only ?? true) ? 'Primary Only' : 'All Emails'}
                           </button>
                         </div>
 

@@ -25,8 +25,16 @@ import win32api
 import win32con
 import win32gui
 
+from backend.config import get_settings
+from backend.tts import DEFAULT_EDGE_VOICE, NeuralSpeaker
 from backend.voice import VoiceActivityDetector
+from backend.wake_word import WakeWordListener
 from dynamic_island_win32 import NativeDynamicIsland
+
+try:
+    import winsound
+except Exception:
+    winsound = None
 
 
 API_BASE = os.getenv("PETER_POOL_API_URL", "http://127.0.0.1:8000").rstrip("/")
@@ -41,16 +49,17 @@ WM_WAKEUP_HUD = win32con.WM_USER + 30
 
 SAMPLE_RATE = 16000
 MAX_RECORD_SECONDS = 15
-VAD_BASE_THRESHOLD = 320.0
+VAD_BASE_THRESHOLD = 460.0
 VAD_SILENCE_SECONDS = 0.95
-VAD_MIN_SPEECH_SECONDS = 0.12
+VAD_MIN_SPEECH_SECONDS = 0.22
 VAD_NO_SPEECH_TIMEOUT = 4.5
 LIVE_PARTIAL_INTERVAL = 0.85
 LIVE_PARTIAL_MIN_AUDIO_SEC = 0.45
 
 
 def _pcm_frames_to_wav_bytes(frames: list[np.ndarray], sample_rate: int = SAMPLE_RATE) -> bytes:
-    audio = np.concatenate(frames, axis=0) if frames else np.zeros((0, 1), dtype=np.int16)
+    flat = [np.asarray(f, dtype=np.int16).reshape(-1) for f in frames if getattr(f, "size", 0) > 0]
+    audio = np.concatenate(flat, axis=0) if flat else np.zeros((0,), dtype=np.int16)
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
         wf.setnchannels(1)
@@ -60,14 +69,39 @@ def _pcm_frames_to_wav_bytes(frames: list[np.ndarray], sample_rate: int = SAMPLE
     return buf.getvalue()
 
 
+def _play_wake_chime() -> None:
+    """Soft non-blocking two-tone chime confirming hands-free wake detection."""
+    if winsound is None:
+        return
+
+    def _beep() -> None:
+        try:
+            winsound.Beep(660, 65)
+            winsound.Beep(880, 85)
+        except Exception:
+            pass
+
+    threading.Thread(target=_beep, name="peter-pool-chime", daemon=True).start()
+
+
 class WindowsTrayIcon:
     """Native Windows System Tray icon using win32gui.Shell_NotifyIcon."""
 
-    def __init__(self, on_island, on_overlay, on_console, on_quit) -> None:
+    def __init__(
+        self,
+        on_island,
+        on_overlay,
+        on_console,
+        on_quit,
+        on_toggle_wake=None,
+        get_wake_enabled=None,
+    ) -> None:
         self.on_island = on_island
         self.on_overlay = on_overlay
         self.on_console = on_console
         self.on_quit = on_quit
+        self.on_toggle_wake = on_toggle_wake
+        self.get_wake_enabled = get_wake_enabled
         self.hwnd: int | None = None
         self._hicon: int = 0
         self._thread: threading.Thread | None = None
@@ -155,6 +189,14 @@ class WindowsTrayIcon:
         win32gui.AppendMenu(menu, win32con.MF_STRING, 1001, "Show Black Dynamic Island")
         win32gui.AppendMenu(menu, win32con.MF_STRING, 1002, "Show Floating Overlay (Ctrl+Shift+Space)")
         win32gui.AppendMenu(menu, win32con.MF_STRING, 1003, "Open Full Console")
+        if self.on_toggle_wake is not None:
+            wake_on = bool(self.get_wake_enabled and self.get_wake_enabled())
+            win32gui.AppendMenu(
+                menu,
+                win32con.MF_STRING,
+                1005,
+                f"Hands-Free Wake Word ('Hey Peter'): {'ON' if wake_on else 'OFF'}",
+            )
         win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
         win32gui.AppendMenu(menu, win32con.MF_STRING, 1004, "Quit Peter Pool")
 
@@ -189,6 +231,8 @@ class WindowsTrayIcon:
                 self.on_overlay()
             elif cmd == 1003:
                 self.on_console()
+            elif cmd == 1005 and self.on_toggle_wake is not None:
+                self.on_toggle_wake()
             elif cmd == 1004:
                 self.on_quit()
             return 0
@@ -204,6 +248,8 @@ class WindowsTrayIcon:
 
 _BRIDGE_WINDOWS: dict[int, webview.Window] = {}
 _BRIDGE_ISLANDS: dict[int, NativeDynamicIsland] = {}
+_BRIDGE_SPEAKERS: dict[int, NeuralSpeaker] = {}
+_BRIDGE_WAKERS: dict[int, WakeWordListener] = {}
 
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
 DWMWCP_DONOTROUND = 1
@@ -217,7 +263,7 @@ class HudBridge:
     so pywebview's js_api inspector never walks native .NET/COM graphs.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, tts_voice: str = DEFAULT_EDGE_VOICE, wake_enabled: bool = True) -> None:
         self.mode: str = "mini"
         self.hidden: bool = False
         self._recording = False
@@ -234,6 +280,10 @@ class HudBridge:
         self._island_conv_id: int | None = None
         self._morphing: bool = False
         self._morph_timer: object | None = None
+        self._tts_voice: str = tts_voice or DEFAULT_EDGE_VOICE
+        self._wake_enabled: bool = bool(wake_enabled)
+        self._auto_speak_next: bool = False
+        self._voice_output_pref: bool = False
 
     def _win(self) -> webview.Window | None:
         return _BRIDGE_WINDOWS.get(id(self))
@@ -241,10 +291,117 @@ class HudBridge:
     def _island(self) -> NativeDynamicIsland | None:
         return _BRIDGE_ISLANDS.get(id(self))
 
-    def attach(self, window: webview.Window, island: NativeDynamicIsland | None = None) -> None:
+    def _speaker(self) -> NeuralSpeaker | None:
+        return _BRIDGE_SPEAKERS.get(id(self))
+
+    def _waker(self) -> WakeWordListener | None:
+        return _BRIDGE_WAKERS.get(id(self))
+
+    def attach(
+        self,
+        window: webview.Window,
+        island: NativeDynamicIsland | None = None,
+        speaker: NeuralSpeaker | None = None,
+        waker: WakeWordListener | None = None,
+    ) -> None:
         _BRIDGE_WINDOWS[id(self)] = window
         if island is not None:
             _BRIDGE_ISLANDS[id(self)] = island
+        if speaker is not None:
+            _BRIDGE_SPEAKERS[id(self)] = speaker
+        if waker is not None:
+            _BRIDGE_WAKERS[id(self)] = waker
+
+    def speak_native(self, text: str, msg_id: str = "__tts__") -> dict[str, object]:
+        speaker = self._speaker()
+        if speaker is None:
+            return {"speaking": False, "error": "Speaker unavailable"}
+        started = speaker.speak_async(text, msg_id=msg_id, voice=self._tts_voice)
+        return {"speaking": started, "msg_id": msg_id if started else None}
+
+    def stop_speaking_native(self) -> dict[str, object]:
+        speaker = self._speaker()
+        if speaker is not None:
+            speaker.stop()
+        return {"speaking": False}
+
+    def set_voice_output_pref(self, enabled: bool) -> dict[str, object]:
+        self._voice_output_pref = bool(enabled)
+        if not self._voice_output_pref:
+            self.stop_speaking_native()
+        return {"voice_output": self._voice_output_pref}
+
+    def get_voice_prefs(self) -> dict[str, object]:
+        waker = self._waker()
+        return {
+            "wake_enabled": bool(self._wake_enabled),
+            "tts_voice": self._tts_voice,
+            "wake_error": waker.last_error if waker else "",
+        }
+
+    def toggle_wake_word(self) -> dict[str, object]:
+        waker = self._waker()
+        self._wake_enabled = not self._wake_enabled
+        err = ""
+        if waker is not None:
+            if self._wake_enabled:
+                def _start_bg() -> None:
+                    ok = waker.start()
+                    if not ok and self._wake_enabled:
+                        self._wake_enabled = False
+                    self._eval_js(
+                        f"window.__peterPoolWakeState?.({json.dumps(self._wake_enabled)}, {json.dumps(waker.last_error)})"
+                    )
+
+                threading.Thread(target=_start_bg, name="wake-word-toggle", daemon=True).start()
+            else:
+                waker.stop()
+        island = self._island()
+        if island is not None and not self._recording and not island.running_task:
+            island.set_state(
+                status_text="Wake word ON ('Hey Peter')" if self._wake_enabled else "Wake word OFF"
+            )
+        self._eval_js(
+            f"window.__peterPoolWakeState?.({json.dumps(self._wake_enabled)}, {json.dumps(err)})"
+        )
+        return {"wake_enabled": self._wake_enabled, "error": err}
+
+    def _on_speaker_state(self, speaking: bool, msg_id: str | None) -> None:
+        self._eval_js(
+            f"window.__peterPoolSpeakState?.({json.dumps(speaking)}, {json.dumps(msg_id)})"
+        )
+
+    def _on_wake_triggered(self, phrase: str) -> None:
+        if self._recording:
+            return
+        speaker = self._speaker()
+        if speaker is not None and speaker.is_speaking:
+            speaker.stop()
+        island = self._island()
+        if island is not None and island.running_task:
+            return
+
+        def _launch_capture() -> None:
+            if winsound is not None:
+                try:
+                    winsound.Beep(660, 60)
+                    winsound.Beep(880, 75)
+                except Exception:
+                    pass
+                time.sleep(0.06)
+            if not self._recording:
+                self.toggle_native_voice(auto_speak_reply=True, from_wake=True)
+
+        threading.Thread(target=_launch_capture, name="wake-start-capture", daemon=True).start()
+
+    def _on_barge_in_triggered(self, seed_frames: list[np.ndarray]) -> None:
+        speaker = self._speaker()
+        if speaker is not None:
+            speaker.stop()
+        self._eval_js("window.__peterPoolSpeakState?.(false, null)")
+        if self._recording:
+            return
+        self.toggle_native_voice(seed_frames=seed_frames, auto_speak_reply=True, from_wake=True)
 
     def _screen_size(self) -> tuple[int, int]:
         user32 = ctypes.windll.user32
@@ -621,7 +778,7 @@ class HudBridge:
                 if not self._recording or self._voice_session_id != session_id:
                     break
                 vad = self._vad
-                if vad is None or not vad.speech_started:
+                if vad is None or not vad.speech_started or vad.speech_seconds < 0.35:
                     continue
                 now = time.monotonic()
                 if now - last_req_ts < LIVE_PARTIAL_INTERVAL:
@@ -670,7 +827,16 @@ class HudBridge:
         elif island.running_task:
             island.set_state(running=False)
 
-    def toggle_native_voice(self) -> dict[str, object]:
+    def toggle_native_voice(
+        self,
+        seed_frames: list[np.ndarray] | None = None,
+        auto_speak_reply: bool = False,
+        from_wake: bool = False,
+    ) -> dict[str, object]:
+        speaker = self._speaker()
+        if speaker is not None and speaker.is_speaking:
+            speaker.stop()
+
         if self._recording:
             self._finish_voice()
             return {"recording": False}
@@ -681,11 +847,15 @@ class HudBridge:
             island.set_state(running=False, status_text="Stopped.")
             return {"recording": False, "stopped": True}
 
+        waker = self._waker()
+        if waker is not None:
+            waker.pause_for_capture()
+
         now = time.monotonic()
         with self._voice_lock:
             self._voice_session_id += 1
             session_id = self._voice_session_id
-            self._audio_frames = []
+            self._audio_frames = [np.asarray(f, dtype=np.int16).reshape(-1, 1).copy() for f in seed_frames] if seed_frames else []
             self._vad = VoiceActivityDetector(
                 start_ts=now,
                 sample_rate=SAMPLE_RATE,
@@ -694,15 +864,20 @@ class HudBridge:
                 min_speech_seconds=VAD_MIN_SPEECH_SECONDS,
                 no_speech_timeout=VAD_NO_SPEECH_TIMEOUT,
             )
+            if self._audio_frames:
+                for idx, chunk in enumerate(self._audio_frames):
+                    self._vad.process_chunk(chunk, now + 0.25 + idx * 0.08)
             self._auto_stop_dispatched = False
             self._last_partial = ""
+            self._auto_speak_next = bool(auto_speak_reply or self._voice_output_pref)
 
             try:
                 def _cb(indata, _frames, _time, _status) -> None:
-                    self._audio_frames.append(indata.copy())
+                    mono_col = np.asarray(indata, dtype=np.int16).reshape(-1, 1).copy()
+                    self._audio_frames.append(mono_col)
                     vad = self._vad
                     if vad is not None and not self._auto_stop_dispatched:
-                        event = vad.process_chunk(indata, time.monotonic())
+                        event = vad.process_chunk(mono_col, time.monotonic())
                         if event in ("stop_silence", "timeout"):
                             self._auto_stop_dispatched = True
                             threading.Thread(
@@ -719,14 +894,19 @@ class HudBridge:
                 )
                 self._stream.start()
             except Exception as exc:
+                self._auto_speak_next = False
+                if waker is not None:
+                    waker.resume_after_capture()
                 return {"recording": False, "error": f"Mic unavailable: {exc}"}
 
             self._recording = True
             if self._island() is not None:
                 self._island().set_state(
                     recording=True,
-                    status_text="Listening... speak now" if self.mode == "mini" else None,
+                    status_text="Listening... speak now" if (self.mode == "mini" or from_wake) else None,
                 )
+            if from_wake and self._win() is not None:
+                self._eval_js("window.__peterPoolVoiceState?.(true)")
             self._timer = threading.Timer(MAX_RECORD_SECONDS, self._finish_voice, args=(session_id,))
             self._timer.daemon = True
             self._timer.start()
@@ -752,6 +932,12 @@ class HudBridge:
             vad = self._vad
             last_partial = self._last_partial
             self._last_partial = ""
+            auto_speak = self._auto_speak_next
+            self._auto_speak_next = False
+
+        waker = self._waker()
+        if waker is not None and self._wake_enabled:
+            waker.resume_after_capture()
 
         run_in_island = self.mode == "mini"
         heard_speech = bool(vad and vad.speech_started and vad.speech_seconds >= VAD_MIN_SPEECH_SECONDS)
@@ -774,10 +960,16 @@ class HudBridge:
 
         if self._win() is not None:
             self._eval_js("window.__peterPoolVoiceState?.(false)")
+            if heard_speech:
+                self._eval_js(
+                    f"window.__peterPoolVoiceProcessing?.(true, {json.dumps(last_partial or 'Transcribing...')})"
+                )
 
         if len(wav_bytes) <= 44 or not heard_speech:
-            if not run_in_island and self._win() is not None and not heard_speech:
-                self._eval_js("window.__peterPoolVoicePartial?.('')")
+            if self._win() is not None:
+                self._eval_js("window.__peterPoolVoiceProcessing?.(false)")
+                if not run_in_island and not heard_speech:
+                    self._eval_js("window.__peterPoolVoicePartial?.('')")
             return
 
         def transcribe() -> None:
@@ -791,10 +983,13 @@ class HudBridge:
                     text = (resp.json().get("text") or "").strip()
             except Exception as exc:
                 if last_partial and not run_in_island:
-                    self._eval_js(f"window.__peterPoolVoiceTranscript?.({json.dumps(last_partial)})")
+                    self._eval_js(
+                        f"window.__peterPoolVoiceTranscript?.({json.dumps(last_partial)}, {json.dumps(auto_speak)})"
+                    )
                     return
                 if run_in_island and self._island() is not None:
                     self._island().set_state(running=False, status_text=f"Voice error: {exc}")
+                self._eval_js("window.__peterPoolVoiceProcessing?.(false)")
                 self._eval_js(
                     f"window.__peterPoolVoiceState?.(false, {json.dumps(str(exc))})"
                 )
@@ -803,10 +998,12 @@ class HudBridge:
             if not text:
                 if run_in_island and self._island() is not None:
                     self._island().set_state(running=False, status_text="Did not catch that.")
+                self._eval_js("window.__peterPoolVoiceProcessing?.(false)")
                 return
 
             if run_in_island and self._island() is not None:
                 self._island().set_state(running=True, status_text=f"Running: {text}")
+                self._eval_js(f"window.__peterPoolVoiceProcessing?.(true, {json.dumps(text)})")
                 try:
                     with httpx.Client(timeout=90.0) as client:
                         res = client.post(
@@ -825,11 +1022,17 @@ class HudBridge:
                     reply = (payload.get("reply") or "Done.").strip()
                 except Exception as exc:
                     reply = f"Error: {exc}"
+                finally:
+                    self._eval_js("window.__peterPoolVoiceProcessing?.(false)")
                 self._island().set_state(running=False, status_text=reply)
+                if auto_speak and reply:
+                    speaker = self._speaker()
+                    if speaker is not None:
+                        speaker.speak_async(reply, msg_id=f"island-{int(time.time() * 1000)}", voice=self._tts_voice)
                 return
 
             self._eval_js(
-                f"window.__peterPoolVoiceTranscript?.({json.dumps(text)})"
+                f"window.__peterPoolVoiceTranscript?.({json.dumps(text)}, {json.dumps(auto_speak)})"
             )
 
         threading.Thread(target=transcribe, daemon=True).start()
@@ -845,7 +1048,20 @@ class SkyHudApp:
         self._last_alert_seq = 0
         self._island_popup_timer: threading.Timer | None = None
         self._island_popup_lock = threading.Lock()
-        self.bridge = HudBridge()
+        settings = get_settings()
+        tts_voice = str(getattr(settings, "tts_voice", "") or DEFAULT_EDGE_VOICE)
+        wake_enabled = bool(getattr(settings, "wake_word_enabled", True))
+        self.bridge = HudBridge(tts_voice=tts_voice, wake_enabled=wake_enabled)
+        self.speaker = NeuralSpeaker(
+            voice=tts_voice,
+            on_state_change=self.bridge._on_speaker_state,
+        )
+        self.waker = WakeWordListener(
+            on_wake=self.bridge._on_wake_triggered,
+            on_barge_in=self.bridge._on_barge_in_triggered,
+            is_tts_speaking=lambda: self.speaker.is_speaking,
+            tts_started_at=lambda: self.speaker.started_at,
+        )
         self.island = NativeDynamicIsland(
             on_new_chat=self.bridge.open_new_chat_overlay,
             on_voice=self.bridge.toggle_native_voice,
@@ -874,13 +1090,15 @@ class SkyHudApp:
             easy_drag=False,
             resizable=False,
         )
-        self.bridge.attach(self.window, self.island)
+        self.bridge.attach(self.window, self.island, self.speaker, self.waker)
 
         self.tray = WindowsTrayIcon(
             on_island=lambda: self.bridge.show_mode("mini"),
             on_overlay=lambda: self.bridge.show_mode("hud"),
             on_console=lambda: self.bridge.show_mode("console"),
             on_quit=self.quit_app,
+            on_toggle_wake=self.bridge.toggle_wake_word,
+            get_wake_enabled=lambda: self.bridge._wake_enabled,
         )
 
     def _set_app_user_model_id(self) -> None:
@@ -895,6 +1113,8 @@ class SkyHudApp:
             if self._island_popup_timer is not None:
                 self._island_popup_timer.cancel()
                 self._island_popup_timer = None
+        self.waker.stop()
+        self.speaker.stop()
         self.bridge._stop_stream()
         self.island.stop()
         self.tray.stop()
@@ -991,6 +1211,16 @@ class SkyHudApp:
     def run(self) -> None:
         self.tray.start()
         self.island.start(initially_visible=True)
+        if self.bridge._wake_enabled:
+            def _boot_waker() -> None:
+                ok = self.waker.start()
+                if not ok and self.bridge._wake_enabled:
+                    self.bridge._wake_enabled = False
+                self.bridge._eval_js(
+                    f"window.__peterPoolWakeState?.({json.dumps(self.bridge._wake_enabled)}, {json.dumps(self.waker.last_error)})"
+                )
+
+            threading.Thread(target=_boot_waker, name="wake-word-init", daemon=True).start()
         self._start_hotkey_listener()
         self._start_reminder_poller()
 
@@ -1002,6 +1232,8 @@ class SkyHudApp:
             gui="edgechromium",
         )
         self._reminder_stop.set()
+        self.waker.stop()
+        self.speaker.stop()
         self.island.stop()
         self.tray.stop()
 

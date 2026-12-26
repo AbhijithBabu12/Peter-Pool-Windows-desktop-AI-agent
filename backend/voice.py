@@ -18,10 +18,20 @@ _SILENCE_ARTIFACTS = frozenset({
     "thank you",
     "thanks for watching.",
     "thanks for watching",
+    "thank you for watching.",
+    "thank you for watching",
     "you",
     "you.",
     "bye.",
     "bye",
+    "hey peter",
+    "hey peter.",
+    "peter pool",
+    "peter pool.",
+    "hey jarvis",
+    "hey jarvis.",
+    "subtitles by",
+    "amara.org",
     "...",
 })
 
@@ -158,6 +168,18 @@ class VoiceTranscriber:
 
         threading.Thread(target=_warm, name="voice-prewarm", daemon=True).start()
 
+    def _segments_look_like_noise(self, segments: Any) -> bool:
+        """Return True if Whisper segment confidence indicates silence / hallucinated noise."""
+        seg_list = list(segments or [])
+        if not seg_list:
+            return False
+        for seg in seg_list:
+            no_sp = seg.get("no_speech_prob", 0.0) if isinstance(seg, dict) else getattr(seg, "no_speech_prob", 0.0)
+            avg_lp = seg.get("avg_logprob", 0.0) if isinstance(seg, dict) else getattr(seg, "avg_logprob", 0.0)
+            if float(no_sp or 0.0) <= 0.60 and float(avg_lp or 0.0) >= -1.02:
+                return False
+        return True
+
     def _transcribe_groq(self, wav_bytes: bytes, prompt: str, fast: bool) -> str | None:
         keys = self._resolve_groq_keys()
         if not keys:
@@ -172,8 +194,12 @@ class VoiceTranscriber:
                     language="en",
                     prompt=prompt,
                     temperature=0.0,
+                    response_format="verbose_json",
                     timeout=timeout,
                 )
+                segments = getattr(resp, "segments", None)
+                if segments and self._segments_look_like_noise(segments):
+                    return ""
                 return (getattr(resp, "text", "") or "").strip()
             except Exception:
                 continue
@@ -185,10 +211,18 @@ class VoiceTranscriber:
             io.BytesIO(wav_bytes),
             beam_size=1,
             vad_filter=True,
+            condition_on_previous_text=False,
+            no_speech_threshold=0.55,
+            log_prob_threshold=-0.95,
             initial_prompt=prompt,
         )
-        text = " ".join(seg.text.strip() for seg in segments if seg.text.strip())
-        return text.strip()
+        valid: list[str] = []
+        for seg in segments:
+            no_sp = getattr(seg, "no_speech_prob", 0.0)
+            avg_lp = getattr(seg, "avg_logprob", 0.0)
+            if no_sp <= 0.58 and avg_lp >= -1.0 and seg.text.strip():
+                valid.append(seg.text.strip())
+        return " ".join(valid).strip()
 
     def transcribe_wav_bytes(
         self,
@@ -202,7 +236,7 @@ class VoiceTranscriber:
         stats = _analyze_wav(wav_bytes)
         if stats is not None:
             duration, rms = stats
-            if duration < 0.18 or rms < 45.0:
+            if duration < 0.20 or rms < 55.0:
                 return ""
 
         hint = build_voice_prompt(prompt)
@@ -214,10 +248,9 @@ class VoiceTranscriber:
             text = self._transcribe_local(wav_bytes, hint)
 
         cleaned = text.strip()
-        if stats is not None and cleaned.lower() in _SILENCE_ARTIFACTS:
-            duration, rms = stats
-            if rms < 160.0 or duration < 0.7:
-                return ""
+        lowered = cleaned.lower()
+        if lowered in _SILENCE_ARTIFACTS or lowered.startswith("voice commands for desktop assistant"):
+            return ""
         return cleaned
 
 
@@ -240,6 +273,7 @@ class VoiceActivityDetector:
         self.min_speech_seconds = min_speech_seconds
         self.no_speech_timeout = no_speech_timeout
         self.noise_floor: float = 180.0
+        self._calib_samples: int = 0
         self.speech_started: bool = False
         self.speech_seconds: float = 0.0
         self.last_speech_ts: float | None = None
@@ -247,10 +281,16 @@ class VoiceActivityDetector:
     def process_rms(self, rms: float, chunk_seconds: float, now: float) -> str:
         if chunk_seconds <= 0:
             return "idle"
-        if now - self.start_ts < 0.20:
-            self.noise_floor = min(900.0, self.noise_floor * 0.7 + rms * 0.3)
+        if now - self.start_ts < 0.22 and not self.speech_started:
+            clamped = max(60.0, min(2600.0, rms))
+            if self._calib_samples == 0:
+                self.noise_floor = clamped
+            else:
+                self.noise_floor = self.noise_floor * 0.65 + clamped * 0.35
+            self._calib_samples += 1
+            return "idle"
 
-        threshold = max(self.base_threshold, self.noise_floor * 2.4)
+        threshold = max(self.base_threshold, self.noise_floor * 2.35)
         if rms >= threshold:
             self.speech_started = True
             self.speech_seconds += chunk_seconds
@@ -258,7 +298,7 @@ class VoiceActivityDetector:
             return "speech"
 
         if not self.speech_started:
-            self.noise_floor = min(900.0, self.noise_floor * 0.92 + rms * 0.08)
+            self.noise_floor = max(60.0, min(2600.0, self.noise_floor * 0.90 + rms * 0.10))
             if now - self.start_ts >= self.no_speech_timeout:
                 return "timeout"
             return "idle"

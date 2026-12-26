@@ -1604,6 +1604,259 @@ def test_agent_stream_live_tokens_and_markdown_sanitization(isolated_env, monkey
     assert "System" in done_evts[0]["result"]["reply"]
 
 
+def test_clean_text_for_speech_and_neural_speaker_stop():
+    from backend.tts import NeuralSpeaker, clean_text_for_speech
+
+    cleaned = clean_text_for_speech("**Hello** check https://example.com/watch?v=1 `code` now")
+    assert cleaned == "Hello check that link code now"
+
+    events = []
+    speaker = NeuralSpeaker(on_state_change=lambda speaking, mid: events.append((speaking, mid)))
+    speaker.is_speaking = True
+    speaker.current_msg_id = "m-1"
+    speaker.stop()
+    assert speaker.is_speaking is False
+    assert speaker._stop_event.is_set()
+    assert events[-1] == (False, None)
+
+
+def test_voice_speak_endpoint_returns_mp3(isolated_env, monkeypatch):
+    import backend.tts as tts_mod
+
+    _, workspace, db_path = isolated_env
+    settings = Settings(DB_PATH=str(db_path), ALLOWED_DIRECTORIES=str(workspace))
+    app = create_app(settings=settings, llm_client=FakeMobileLLM([]), enable_scheduler=False)
+    client = TestClient(app)
+
+    monkeypatch.setattr(tts_mod, "synthesize_edge_mp3", lambda text, voice=tts_mod.DEFAULT_EDGE_VOICE: b"ID3-TEST-MP3")
+
+    res = client.post("/voice/speak", json={"text": "Hello Abhijith, battery is at 90 percent."})
+    assert res.status_code == 200
+    assert res.headers["content-type"].startswith("audio/mpeg")
+    assert res.content == b"ID3-TEST-MP3"
+
+    bad = client.post("/voice/speak", json={"text": "   **   "})
+    assert bad.status_code == 422
+
+
+def test_wake_phrase_matching_variants():
+    from backend.wake_word import matches_wake_phrase
+
+    assert matches_wake_phrase("Hey Peter, open Spotify") == "hey peter"
+    assert matches_wake_phrase("hey peter!") == "hey peter"
+    assert matches_wake_phrase("A Peter, what time is it") == "hey peter"
+    assert matches_wake_phrase("Peter Pool check my mail") == "peter pool"
+    assert matches_wake_phrase("Hey Jarvis play music") == "hey jarvis"
+    assert matches_wake_phrase("Open notepad and write notes") is None
+    assert matches_wake_phrase("Say hello to Peter tomorrow") is None
+
+
+def test_wake_word_listener_barge_in_and_echo_grace():
+    import numpy as np
+    from backend.wake_word import WakeWordListener
+
+    wakes = []
+    barges = []
+    speaking = {"active": True, "started_at": 100.0}
+
+    listener = WakeWordListener(
+        on_wake=wakes.append,
+        on_barge_in=barges.append,
+        is_tts_speaking=lambda: speaking["active"],
+        tts_started_at=lambda: speaking["started_at"],
+    )
+    listener.enabled = True
+
+    loud_chunk = np.full((1280,), 2200, dtype=np.int16)
+
+    # Inside 380ms echo grace period -> ignored so TTS speaker doesn't interrupt itself
+    listener._process_chunk(loud_chunk, 100.15)
+    listener._process_chunk(loud_chunk, 100.25)
+    assert barges == []
+
+    # After grace period -> 3 loud speech chunks trigger barge-in with seed frames
+    listener._process_chunk(loud_chunk, 100.50)
+    listener._process_chunk(loud_chunk, 100.58)
+    listener._process_chunk(loud_chunk, 100.66)
+    assert len(barges) == 1
+    assert len(barges[0]) == 3
+
+    # Paused state ignores audio completely
+    listener.pause_for_capture()
+    listener._process_chunk(loud_chunk, 100.90)
+    listener._process_chunk(loud_chunk, 100.98)
+    assert len(barges) == 1
+
+
+def test_wake_word_calibrates_high_noise_floor_and_ignores_hum():
+    import numpy as np
+    from backend.wake_word import WakeWordListener
+
+    spot_calls = []
+    listener = WakeWordListener(on_wake=lambda p: None)
+    listener.enabled = True
+    listener._check_hey_peter_async = lambda snap: spot_calls.append(len(snap))
+
+    # Simulate a noisy laptop mic with ~700 RMS steady room hum
+    hum_chunk = np.full((1280,), 700, dtype=np.int16)
+    for i in range(25):
+        listener._process_chunk(hum_chunk, 10.0 + i * 0.08)
+
+    assert listener._ambient_rms >= 600.0
+    assert listener._speech_frames == 0
+    assert spot_calls == []
+
+
+def test_voice_vad_calibrates_noisy_mic_and_rejects_whisper_hallucinations(monkeypatch):
+    import io
+    import wave
+    import numpy as np
+    from types import SimpleNamespace
+    from backend.voice import VoiceActivityDetector, VoiceTranscriber
+
+    # 1. Noisy mic calibration at ~700 RMS should never trigger phantom speech
+    vad = VoiceActivityDetector(start_ts=0.0, base_threshold=460.0)
+    assert vad.process_rms(rms=700.0, chunk_seconds=0.1, now=0.05) == "idle"
+    assert vad.process_rms(rms=720.0, chunk_seconds=0.1, now=0.15) == "idle"
+    assert vad.process_rms(rms=710.0, chunk_seconds=0.1, now=0.35) == "idle"
+    assert vad.speech_started is False
+
+    # 2. Whisper verbose_json low-confidence / high no_speech_prob hallucination is dropped
+    t = np.linspace(0, 0.5, 8000, endpoint=False)
+    samples = (1200 * np.sin(2 * np.pi * 220 * t)).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(samples.tobytes())
+    wav_bytes = buf.getvalue()
+
+    class HallucinatingTranscriptions:
+        def create(self, **_kwargs):
+            return SimpleNamespace(
+                text="Hey Peter, open Chrome",
+                segments=[{"no_speech_prob": 0.86, "avg_logprob": -1.35}],
+            )
+
+    vt = VoiceTranscriber(groq_api_keys=["fake-key"])
+    monkeypatch.setattr(
+        vt,
+        "_get_groq_client",
+        lambda key, timeout: SimpleNamespace(
+            audio=SimpleNamespace(transcriptions=HallucinatingTranscriptions())
+        ),
+    )
+    assert vt.transcribe_wav_bytes(wav_bytes) == ""
+
+    # 3. Direct silence artifact phrase ("Hey Peter.") is suppressed even without segments
+    class ArtifactTranscriptions:
+        def create(self, **_kwargs):
+            return SimpleNamespace(text="Hey Peter.")
+
+    monkeypatch.setattr(
+        vt,
+        "_get_groq_client",
+        lambda key, timeout: SimpleNamespace(
+            audio=SimpleNamespace(transcriptions=ArtifactTranscriptions())
+        ),
+    )
+    assert vt.transcribe_wav_bytes(wav_bytes) == ""
+
+
+def test_gmail_primary_only_filtering_and_toggle(isolated_env, monkeypatch):
+    import email
+    from backend.alerts.gmail_watcher import GmailWatcher, is_gmail_message_primary
+
+    # 1. Label & header checks distinguish Primary vs Promotions/Social
+    assert is_gmail_message_primary(r'(\Inbox \Important "Category Personal")') is True
+    assert is_gmail_message_primary(r'(\Inbox "Category Promotions")') is False
+    assert is_gmail_message_primary(r'(\Inbox "Category Social")') is False
+    promo_msg = email.message_from_string(
+        "From: Store <deals@shop.com>\r\nSubject: 50% OFF\r\nList-Unsubscribe: <mailto:u@shop.com>\r\nPrecedence: bulk\r\n\r\nSale"
+    )
+    assert is_gmail_message_primary("", promo_msg) is False
+
+    # 2. Fake IMAP mailbox verifying UID advance + primary_only=True excludes promo/social
+    class FakeImap:
+        def select(self, *_args, **_kwargs):
+            return ("OK", [b"10"])
+
+        def uid(self, cmd, _charset, *args):
+            if cmd == "search":
+                if args and args[0] == "ALL":
+                    return ("OK", [b"100"])
+                if "X-GM-RAW" in args:
+                    return ("OK", [b"101"])
+                return ("OK", [b"101 102"])
+            if cmd == "fetch":
+                uid_str = str(_charset)
+                spec = str(args[0]) if args else ""
+                if "X-GM-LABELS" in spec:
+                    lbl = b'(\\Inbox)' if uid_str == "101" else b'(\\Inbox "Category Promotions")'
+                    return ("OK", [(b"101 (X-GM-LABELS " + lbl + b")",)])
+                if "RFC822.SIZE" in spec:
+                    return ("OK", [b"1 (RFC822.SIZE 512)"])
+                raw = (
+                    b"From: Alex <alex@example.com>\r\nSubject: Project sync\r\nMessage-ID: <m101@test>\r\n\r\nReady"
+                    if uid_str == "101"
+                    else b"From: Promo <promo@store.com>\r\nSubject: Big Sale\r\nMessage-ID: <m102@test>\r\n\r\nBuy"
+                )
+                return ("OK", [(b"1 (BODY[] {100})", raw)])
+            return ("NO", [])
+
+        def logout(self):
+            return ("BYE", [])
+
+    watcher = GmailWatcher()
+    monkeypatch.setattr(watcher, "_ensure_imap", lambda *_a: FakeImap())
+
+    # Initial baseline scan captures UID 100
+    assert watcher._poll_imap("me@gmail.com", "pass", primary_only=True) == []
+    # Next poll: UID 101 (Primary) delivered, UID 102 (Promotions) filtered out, cursor advances past 102
+    res = watcher._poll_imap("me@gmail.com", "pass", primary_only=True)
+    assert len(res) == 1
+    assert res[0]["title"] == "Project sync"
+    assert watcher._last_imap_uid == 102
+
+    # 3. API toggle controls gmail_primary_only setting live
+    _, workspace, db_path = isolated_env
+    settings = Settings(DB_PATH=str(db_path), ALLOWED_DIRECTORIES=str(workspace))
+    app = create_app(settings=settings, llm_client=FakeMobileLLM([]), enable_scheduler=False)
+    client = TestClient(app)
+
+    s0 = client.get("/alerts/watchers").json()
+    assert s0["gmail"]["primary_only"] is True
+    s1 = client.post("/alerts/watchers/config", json={"gmail_primary_only": False}).json()
+    assert s1["gmail"]["primary_only"] is False
+    s2 = client.post("/alerts/watchers/config", json={"gmail_primary_only": True}).json()
+    assert s2["gmail"]["primary_only"] is True
+
+
+def test_wake_word_stop_during_boot_releases_mic_and_caps_ambient():
+    import numpy as np
+    from backend.wake_word import WakeWordListener
+
+    listener = WakeWordListener(on_wake=lambda _p: None)
+    listener.enabled = True
+
+    # Even if loud 2500-RMS chunks arrive during initial calibration, ambient caps cleanly at <=950
+    loud = np.full((1280,), 2500, dtype=np.int16)
+    for i in range(12):
+        listener._process_chunk(loud, 1.0 + i * 0.08)
+    assert listener._ambient_rms <= 950.0
+
+    # Simulating stop() called mid-init: start() must NOT open an InputStream once stopped
+    listener._init_openwakeword = lambda: listener.stop()
+    assert listener.start() is False
+    assert listener.enabled is False
+    assert listener._stream is None
+
+
+
+
+
+
 
 
 

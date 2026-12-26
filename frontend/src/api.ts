@@ -140,6 +140,7 @@ export interface AlertWatcherStatus {
   };
   gmail: {
     enabled: boolean;
+    primary_only?: boolean;
     mode: 'oauth' | 'imap' | 'unconfigured';
     configured: boolean;
     gmail_email: string;
@@ -303,6 +304,7 @@ export const api = {
   updateAlertWatchers: (payload: {
     whatsapp_enabled?: boolean;
     gmail_enabled?: boolean;
+    gmail_primary_only?: boolean;
     win_toast_enabled?: boolean;
     gmail_email?: string;
     gmail_app_password?: string;

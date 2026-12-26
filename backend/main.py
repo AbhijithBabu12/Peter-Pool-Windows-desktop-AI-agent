@@ -11,7 +11,7 @@ _ROOT_DIR = str(Path(__file__).resolve().parent.parent)
 if _ROOT_DIR not in sys.path:
     sys.path.insert(0, _ROOT_DIR)
 
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -69,6 +69,11 @@ class LlmConfigRequest(BaseModel):
     smart_api_key: str | None = Field(default=None, max_length=250)
 
 
+class SpeakRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+    voice: str | None = Field(default=None, max_length=80)
+
+
 class AlertRuleCreateRequest(BaseModel):
     source: str = Field(default="all", min_length=1, max_length=40)
     rule_type: Literal["vip", "mute", "keyword"]
@@ -78,6 +83,7 @@ class AlertRuleCreateRequest(BaseModel):
 class AlertWatcherConfigRequest(BaseModel):
     whatsapp_enabled: bool | None = None
     gmail_enabled: bool | None = None
+    gmail_primary_only: bool | None = None
     win_toast_enabled: bool | None = None
     gmail_email: str | None = Field(default=None, max_length=160)
     gmail_app_password: str | None = Field(default=None, max_length=160)
@@ -246,6 +252,22 @@ def create_app(
             raise HTTPException(status_code=500, detail=f"Voice transcription error: {exc}") from exc
         return {"text": text}
 
+    @app.post("/voice/speak")
+    def voice_speak(request: SpeakRequest):
+        from backend.tts import DEFAULT_EDGE_VOICE, clean_text_for_speech, synthesize_edge_mp3
+
+        cleaned = clean_text_for_speech(request.text)
+        if not cleaned:
+            raise HTTPException(status_code=422, detail="No speakable text provided.")
+        voice = (request.voice or getattr(settings, "tts_voice", "") or DEFAULT_EDGE_VOICE).strip()
+        try:
+            mp3_bytes = synthesize_edge_mp3(cleaned, voice=voice)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Neural TTS synthesis failed: {exc}") from exc
+        if not mp3_bytes:
+            raise HTTPException(status_code=502, detail="Neural TTS produced empty audio.")
+        return Response(content=mp3_bytes, media_type="audio/mpeg")
+
     @app.post("/chat/stream")
     def chat_stream(request: ChatRequest):
         messages = [message.model_dump() for message in request.messages]
@@ -406,6 +428,8 @@ def create_app(
             updates["whatsapp_enabled"] = "true" if request.whatsapp_enabled else "false"
         if request.gmail_enabled is not None:
             updates["gmail_enabled"] = "true" if request.gmail_enabled else "false"
+        if request.gmail_primary_only is not None:
+            updates["gmail_primary_only"] = "true" if request.gmail_primary_only else "false"
         if request.win_toast_enabled is not None:
             updates["win_toast_enabled"] = "true" if request.win_toast_enabled else "false"
         if request.gmail_email is not None:

@@ -59,7 +59,12 @@ class Settings(BaseSettings):
     )
     whatsapp_alerts_enabled: bool = Field(default=True, alias="WHATSAPP_ALERTS_ENABLED")
     gmail_alerts_enabled: bool = Field(default=True, alias="GMAIL_ALERTS_ENABLED")
+    gmail_primary_only: bool = Field(default=True, alias="GMAIL_PRIMARY_ONLY")
     win_toast_alerts_enabled: bool = Field(default=True, alias="WIN_TOAST_ALERTS_ENABLED")
+
+    # Hands-free wake word & neural TTS
+    wake_word_enabled: bool = Field(default=True, alias="WAKE_WORD_ENABLED")
+    tts_voice: str = Field(default="en-US-AndrewNeural", alias="TTS_VOICE")
 
     def resolved_groq_keys(self) -> list[str]:
         """Return deduplicated non-empty Groq API keys in priority order."""

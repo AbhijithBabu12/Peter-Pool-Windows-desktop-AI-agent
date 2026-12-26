@@ -11,6 +11,51 @@ from typing import Any
 from backend.config import PROJECT_ROOT, Settings, get_settings
 
 GMAIL_READONLY_SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
+NON_PRIMARY_OAUTH_LABELS = frozenset({
+    "CATEGORY_PROMOTIONS",
+    "CATEGORY_SOCIAL",
+    "CATEGORY_UPDATES",
+    "CATEGORY_FORUMS",
+    "SPAM",
+    "TRASH",
+})
+NON_PRIMARY_IMAP_MARKERS = (
+    "category promotions",
+    "category social",
+    "category updates",
+    "category forums",
+    "\\\\promotions",
+    "\\\\social",
+    "\\\\updates",
+    "\\\\forums",
+    "\\\\spam",
+    "\\\\trash",
+)
+
+
+def is_gmail_message_primary(
+    labels_raw: bytes | str = "",
+    msg: email.message.Message | None = None,
+) -> bool:
+    """Return False for Promotions/Social/Updates/Forums/Bulk emails, True for Primary."""
+    labels_text = (
+        labels_raw.decode("utf-8", errors="replace")
+        if isinstance(labels_raw, (bytes, bytearray))
+        else str(labels_raw or "")
+    ).lower()
+    if any(marker in labels_text for marker in NON_PRIMARY_IMAP_MARKERS):
+        return False
+    if msg is not None:
+        list_unsub = str(msg.get("List-Unsubscribe") or "").strip()
+        precedence = str(msg.get("Precedence") or "").strip().lower()
+        auto_submitted = str(msg.get("Auto-Submitted") or "").strip().lower()
+        # Only use header fallback if Gmail labels did not explicitly mark Personal
+        if "category personal" not in labels_text and (
+            (list_unsub and precedence in ("bulk", "list", "junk"))
+            or auto_submitted.startswith("auto-generated")
+        ):
+            return False
+    return True
 
 
 def _decode_mime_header(raw_value: str | None) -> str:
@@ -137,7 +182,7 @@ class GmailWatcher:
         self._imap_identity = ident
         return mail
 
-    def _poll_oauth(self) -> list[dict[str, Any]]:
+    def _poll_oauth(self, primary_only: bool = True) -> list[dict[str, Any]]:
         from google.auth.transport.requests import Request
         from google.oauth2.credentials import Credentials
         from googleapiclient.discovery import build
@@ -149,10 +194,11 @@ class GmailWatcher:
             token_path.write_text(creds.to_json(), encoding="utf-8")
 
         service = build("gmail", "v1", credentials=creds, cache_discovery=False)
+        query = "in:inbox category:primary" if primary_only else "in:inbox"
         res = (
             service.users()
             .messages()
-            .list(userId="me", q="in:inbox", maxResults=15)
+            .list(userId="me", q=query, maxResults=15)
             .execute()
         )
         msgs = res.get("messages") or []
@@ -179,6 +225,9 @@ class GmailWatcher:
                 )
                 .execute()
             )
+            label_ids = {str(lbl).upper() for lbl in (detail.get("labelIds") or [])}
+            if primary_only and (label_ids & NON_PRIMARY_OAUTH_LABELS):
+                continue
             headers = {
                 str(h.get("name") or "").lower(): str(h.get("value") or "")
                 for h in detail.get("payload", {}).get("headers", [])
@@ -200,7 +249,12 @@ class GmailWatcher:
         self._baseline_key = baseline_key
         return events
 
-    def _poll_imap(self, gmail_email: str, gmail_app_password: str) -> list[dict[str, Any]]:
+    def _poll_imap(
+        self,
+        gmail_email: str,
+        gmail_app_password: str,
+        primary_only: bool = True,
+    ) -> list[dict[str, Any]]:
         baseline_key = f"imap:{gmail_email}"
         events: list[dict[str, Any]] = []
 
@@ -233,6 +287,23 @@ class GmailWatcher:
             if not new_uids:
                 return []
 
+            primary_uid_set: set[int] | None = None
+            if primary_only:
+                try:
+                    p_typ, p_data = mail.uid(
+                        "search",
+                        None,
+                        "UID",
+                        f"{self._last_imap_uid + 1}:*",
+                        "X-GM-RAW",
+                        '"in:inbox category:primary"',
+                    )
+                    if p_typ == "OK" and p_data is not None:
+                        raw_ids = p_data[0] or b""
+                        primary_uid_set = {int(u) for u in raw_ids.split() if u.isdigit()}
+                except Exception:
+                    primary_uid_set = None
+
             new_uids.sort()
             for uid_int in new_uids[-15:]:
                 uid_str = str(uid_int)
@@ -243,6 +314,29 @@ class GmailWatcher:
                 if key in self._seen_ids:
                     continue
                 self._seen_ids.add(key)
+
+                if primary_only and primary_uid_set is not None and uid_int not in primary_uid_set:
+                    continue
+
+                labels_raw: bytes | str = b""
+                if primary_only:
+                    try:
+                        lbl_typ, lbl_data = mail.uid("fetch", uid_str, "(X-GM-LABELS)")
+                        if lbl_typ == "OK" and lbl_data:
+                            labels_raw = " ".join(
+                                item.decode("utf-8", errors="replace")
+                                if isinstance(item, (bytes, bytearray))
+                                else (
+                                    item[0].decode("utf-8", errors="replace")
+                                    if isinstance(item, tuple) and isinstance(item[0], (bytes, bytearray))
+                                    else str(item)
+                                )
+                                for item in lbl_data
+                            )
+                            if not is_gmail_message_primary(labels_raw):
+                                continue
+                    except Exception:
+                        pass
 
                 # Check message size first so large attachments never time out the body fetch
                 sz_typ, sz_data = mail.uid("fetch", uid_str, "(RFC822.SIZE)")
@@ -257,7 +351,7 @@ class GmailWatcher:
                         msg_size = int(m.group(1))
 
                 fetch_query = (
-                    "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID)])"
+                    "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED)])"
                     if msg_size > 400_000
                     else "(BODY.PEEK[])"
                 )
@@ -273,6 +367,8 @@ class GmailWatcher:
                     continue
 
                 msg = email.message_from_bytes(raw_bytes)
+                if primary_only and not is_gmail_message_primary(labels_raw, msg):
+                    continue
                 display_name, addr = parseaddr(_decode_mime_header(msg.get("From")))
                 sender = display_name or addr or "Gmail"
                 subject = _decode_mime_header(msg.get("Subject")) or "(No subject)"
@@ -295,7 +391,12 @@ class GmailWatcher:
             self._seen_ids = set(list(self._seen_ids)[-300:])
         return events
 
-    def poll(self, gmail_email: str, gmail_app_password: str) -> list[dict[str, Any]]:
+    def poll(
+        self,
+        gmail_email: str,
+        gmail_app_password: str,
+        primary_only: bool = True,
+    ) -> list[dict[str, Any]]:
         self.mode = self.detect_mode(gmail_email, gmail_app_password)
         if self.mode == "unconfigured":
             self.last_error = ""
@@ -303,9 +404,9 @@ class GmailWatcher:
             return []
         try:
             if self.mode == "oauth":
-                res = self._poll_oauth()
+                res = self._poll_oauth(primary_only=primary_only)
             else:
-                res = self._poll_imap(gmail_email, gmail_app_password)
+                res = self._poll_imap(gmail_email, gmail_app_password, primary_only=primary_only)
             self.last_error = ""
             return res
         except Exception as exc:
