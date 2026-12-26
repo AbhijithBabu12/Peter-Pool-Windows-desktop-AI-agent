@@ -12,6 +12,18 @@ from typing import Any, Callable
 import numpy as np
 
 DEFAULT_EDGE_VOICE = "en-US-AndrewNeural"
+VOICE_PRESETS: list[dict[str, str]] = [
+    {"id": "en-US-AndrewNeural", "label": "Andrew — Natural Male (US)", "style": "Natural Assistant"},
+    {"id": "en-GB-OliverNeural", "label": "Oliver — British Male (UK)", "style": "Jarvis / Butler"},
+    {"id": "en-US-ChristopherNeural", "label": "Christopher — Deep Male (US)", "style": "Deep Narrator"},
+    {"id": "en-US-GuyNeural", "label": "Guy — Casual Male (US)", "style": "Friendly Hero"},
+    {"id": "en-US-BrianNeural", "label": "Brian — Crisp Male (US)", "style": "Studio Clear"},
+    {"id": "en-US-AriaNeural", "label": "Aria — Expressive Female (US)", "style": "Dynamic"},
+    {"id": "en-GB-HollieNeural", "label": "Hollie — British Female (UK)", "style": "Warm UK"},
+    {"id": "en-AU-WilliamMultilingualNeural", "label": "William — Australian Male", "style": "Relaxed"},
+    {"id": "en-IN-PrabhatNeural", "label": "Prabhat — Indian Male (IN)", "style": "Natural IN"},
+    {"id": "en-IN-NeerjaNeural", "label": "Neerja — Indian Female (IN)", "style": "Warm IN"},
+]
 _PCM_CACHE_MAX = 16
 _PCM_CACHE: OrderedDict[tuple[str, int, int, str], np.ndarray] = OrderedDict()
 _CACHE_LOCK = threading.Lock()

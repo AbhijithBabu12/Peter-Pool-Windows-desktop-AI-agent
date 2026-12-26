@@ -263,7 +263,7 @@ class HudBridge:
     so pywebview's js_api inspector never walks native .NET/COM graphs.
     """
 
-    def __init__(self, tts_voice: str = DEFAULT_EDGE_VOICE, wake_enabled: bool = True) -> None:
+    def __init__(self, tts_voice: str = DEFAULT_EDGE_VOICE, wake_enabled: bool = False) -> None:
         self.mode: str = "mini"
         self.hidden: bool = False
         self._recording = False
@@ -331,6 +331,14 @@ class HudBridge:
             self.stop_speaking_native()
         return {"voice_output": self._voice_output_pref}
 
+    def set_tts_voice(self, voice: str) -> dict[str, object]:
+        clean = (voice or "").strip() or DEFAULT_EDGE_VOICE
+        self._tts_voice = clean
+        speaker = self._speaker()
+        if speaker is not None:
+            speaker.voice = clean
+        return {"tts_voice": self._tts_voice}
+
     def get_voice_prefs(self) -> dict[str, object]:
         waker = self._waker()
         return {
@@ -349,6 +357,9 @@ class HudBridge:
                     ok = waker.start()
                     if not ok and self._wake_enabled:
                         self._wake_enabled = False
+                    island_inner = self._island()
+                    if island_inner is not None:
+                        island_inner.set_state(wake_enabled=self._wake_enabled)
                     self._eval_js(
                         f"window.__peterPoolWakeState?.({json.dumps(self._wake_enabled)}, {json.dumps(waker.last_error)})"
                     )
@@ -357,10 +368,14 @@ class HudBridge:
             else:
                 waker.stop()
         island = self._island()
-        if island is not None and not self._recording and not island.running_task:
-            island.set_state(
-                status_text="Wake word ON ('Hey Peter')" if self._wake_enabled else "Wake word OFF"
-            )
+        if island is not None:
+            if not self._recording and not island.running_task:
+                island.set_state(
+                    wake_enabled=self._wake_enabled,
+                    status_text="Wake word ON ('Hey Peter' / 'Hi Peter')" if self._wake_enabled else "Wake word OFF",
+                )
+            else:
+                island.set_state(wake_enabled=self._wake_enabled)
         self._eval_js(
             f"window.__peterPoolWakeState?.({json.dumps(self._wake_enabled)}, {json.dumps(err)})"
         )
@@ -517,6 +532,40 @@ class HudBridge:
         py = wa_y + int(round(28 * scale))
         return px, py, pw, ph
 
+    def _set_bounds_on_ui(
+        self,
+        native: object,
+        hwnd: int,
+        x: int,
+        y: int,
+        w: int,
+        h: int,
+        *,
+        top_most: bool,
+        rounded: bool,
+        FormWindowState: object,
+        Size: object,
+    ) -> None:
+        """Apply exact borderless bounds without WinForms FormWindowState.Maximized offset glitches."""
+        if FormWindowState is not None and native.WindowState != FormWindowState.Normal:
+            native.WindowState = FormWindowState.Normal
+        if Size is not None:
+            try:
+                native.MinimumSize = Size(0, 0)
+                native.MaximumSize = Size(0, 0)
+            except Exception:
+                pass
+        native.TopMost = top_most
+        try:
+            from System.Drawing import Rectangle
+
+            native.Bounds = Rectangle(int(x), int(y), int(w), int(h))
+        except Exception:
+            pass
+        swp_flags = 0x0004 | 0x0010  # SWP_NOZORDER | SWP_NOACTIVATE
+        ctypes.windll.user32.SetWindowPos(hwnd, 0, int(x), int(y), int(w), int(h), swp_flags)
+        self._set_dwm_corner(hwnd, DWMWCP_ROUND if rounded else DWMWCP_DONOTROUND)
+
     def _animate_container_on_ui(
         self,
         target_mode: str,
@@ -534,8 +583,7 @@ class HudBridge:
             return
 
         self._stop_morph_timer_on_ui()
-        wa_x, wa_y, wa_w, wa_h, scale, FormWindowState, _Size = self._get_work_area_and_scale(native, hwnd)
-        swp_flags = 0x0004 | 0x0010  # SWP_NOZORDER | SWP_NOACTIVATE
+        wa_x, wa_y, wa_w, wa_h, scale, FormWindowState, Size = self._get_work_area_and_scale(native, hwnd)
         island = self._island()
 
         if target_mode == "mini":
@@ -543,6 +591,20 @@ class HudBridge:
                 island.show(animate=True)
             if native.Visible:
                 native.Hide()
+            # Pre-stage hidden WebView2 back to Overlay bounds so next reveal never flashes Full UI bounds
+            dst_x, dst_y, dst_w, dst_h = self._hud_rect(wa_x, wa_y, wa_w, scale, self._hud_content_height)
+            self._set_bounds_on_ui(
+                native,
+                hwnd,
+                dst_x,
+                dst_y,
+                dst_w,
+                dst_h,
+                top_most=True,
+                rounded=True,
+                FormWindowState=FormWindowState,
+                Size=Size,
+            )
             return
 
         if target_mode == "hud":
@@ -556,19 +618,19 @@ class HudBridge:
         self._apply_window_icon_on_ui(native, hwnd)
         if FormWindowState is not None and native.WindowState == FormWindowState.Minimized:
             native.WindowState = FormWindowState.Normal
-        native.TopMost = target_mode == "hud"
 
-        if target_mode == "console":
-            self._set_dwm_corner(hwnd, DWMWCP_DONOTROUND)
-            if FormWindowState is not None:
-                native.WindowState = FormWindowState.Maximized
-            else:
-                ctypes.windll.user32.SetWindowPos(hwnd, 0, dst_x, dst_y, dst_w, dst_h, swp_flags)
-        else:
-            if FormWindowState is not None and native.WindowState != FormWindowState.Normal:
-                native.WindowState = FormWindowState.Normal
-            ctypes.windll.user32.SetWindowPos(hwnd, 0, dst_x, dst_y, dst_w, dst_h, swp_flags)
-            self._set_dwm_corner(hwnd, DWMWCP_ROUND)
+        self._set_bounds_on_ui(
+            native,
+            hwnd,
+            dst_x,
+            dst_y,
+            dst_w,
+            dst_h,
+            top_most=(target_mode == "hud"),
+            rounded=(target_mode != "console"),
+            FormWindowState=FormWindowState,
+            Size=Size,
+        )
 
         if show_window or not native.Visible:
             native.Show()
@@ -590,41 +652,67 @@ class HudBridge:
         if not hwnd:
             return
 
+        wa_x, wa_y, wa_w, wa_h, scale, FormWindowState, Size = self._get_work_area_and_scale(native, hwnd)
+
         if mode == "mini":
             if native.Visible:
                 native.Hide()
+            px, py, pw, ph = self._hud_rect(wa_x, wa_y, wa_w, scale, self._hud_content_height)
+            self._set_bounds_on_ui(
+                native,
+                hwnd,
+                px,
+                py,
+                pw,
+                ph,
+                top_most=True,
+                rounded=True,
+                FormWindowState=FormWindowState,
+                Size=Size,
+            )
             return
-
-        wa_x, wa_y, wa_w, wa_h, scale, FormWindowState, _Size = self._get_work_area_and_scale(native, hwnd)
 
         if show_window:
             native.ShowInTaskbar = True
             if FormWindowState is not None and native.WindowState == FormWindowState.Minimized:
                 native.WindowState = FormWindowState.Normal
-            native.Show()
-            native.Activate()
 
         if mode == "console":
             native.ShowInTaskbar = True
-            native.TopMost = False
-            self._set_dwm_corner(hwnd, DWMWCP_DONOTROUND)
-            if FormWindowState is not None and native.WindowState != FormWindowState.Maximized:
-                native.WindowState = FormWindowState.Maximized
-            elif FormWindowState is None:
-                swp_flags = 0x0004 | 0x0010
-                ctypes.windll.user32.SetWindowPos(hwnd, 0, wa_x, wa_y, wa_w, wa_h, swp_flags)
+            self._set_bounds_on_ui(
+                native,
+                hwnd,
+                wa_x,
+                wa_y,
+                wa_w,
+                wa_h,
+                top_most=False,
+                rounded=False,
+                FormWindowState=FormWindowState,
+                Size=Size,
+            )
+            if show_window:
+                native.Show()
+                native.Activate()
             return
 
-        if FormWindowState is not None and native.WindowState != FormWindowState.Normal:
-            native.WindowState = FormWindowState.Normal
         native.ShowInTaskbar = True
-
         px, py, pw, ph = self._hud_rect(wa_x, wa_y, wa_w, scale, content_height, has_result)
-        if not native.TopMost:
-            native.TopMost = True
-        swp_flags = 0x0004 | 0x0010  # SWP_NOZORDER | SWP_NOACTIVATE
-        ctypes.windll.user32.SetWindowPos(hwnd, 0, px, py, pw, ph, swp_flags)
-        self._set_dwm_corner(hwnd, DWMWCP_ROUND)
+        self._set_bounds_on_ui(
+            native,
+            hwnd,
+            px,
+            py,
+            pw,
+            ph,
+            top_most=True,
+            rounded=True,
+            FormWindowState=FormWindowState,
+            Size=Size,
+        )
+        if show_window:
+            native.Show()
+            native.Activate()
 
     def _eval_js(self, script: str) -> None:
         win = self._win()
@@ -695,31 +783,55 @@ class HudBridge:
                 self._island().show()
             return
 
-        self._run_on_ui(
-            lambda: self._animate_container_on_ui(
-                mode,
-                "mini" if (was_hidden or prev == "mini") else prev,
-                show_window=True,
-                content_height=eff_h,
+        if mode == "mini":
+            self._run_on_ui(
+                lambda: self._animate_container_on_ui("mini", prev, show_window=False, content_height=eff_h)
             )
-        )
-        if mode != "mini":
+            # Pre-stage hidden WebView2 back to Overlay DOM so next Overlay open has zero flash
             threading.Thread(
                 target=self._eval_js,
-                args=(f"window.__peterPoolSetMode?.({json.dumps(mode)})",),
+                args=("window.__peterPoolPrepareMode?.('hud')",),
                 daemon=True,
             ).start()
+            return
+
+        def _prepare_then_show() -> None:
+            # Ensure React commits target viewMode & CSS class BEFORE showing native WinForms surface
+            self._eval_js(f"window.__peterPoolPrepareMode?.({json.dumps(mode)})")
+            time.sleep(0.03)
+            self._run_on_ui(
+                lambda: self._animate_container_on_ui(
+                    mode,
+                    "mini" if (was_hidden or prev == "mini") else prev,
+                    show_window=True,
+                    content_height=eff_h,
+                )
+            )
+
+        threading.Thread(target=_prepare_then_show, name="hud-show-mode", daemon=True).start()
 
     def open_new_chat_overlay(self) -> None:
         self._island_conv_id = None
         if self._island() is not None:
             self._island().set_state(status_text="")
-        threading.Thread(
-            target=self._eval_js,
-            args=("window.__peterPoolNewChat?.()",),
-            daemon=True,
-        ).start()
-        self.show_mode("hud")
+        self.hidden = False
+        self.mode = "hud"
+        eff_h = self._hud_content_height
+        self._last_geom = ("hud", False, eff_h)
+
+        def _prepare_new_chat() -> None:
+            self._eval_js("window.__peterPoolNewChat?.()")
+            time.sleep(0.03)
+            self._run_on_ui(
+                lambda: self._animate_container_on_ui(
+                    "hud",
+                    "mini",
+                    show_window=True,
+                    content_height=eff_h,
+                )
+            )
+
+        threading.Thread(target=_prepare_new_chat, name="hud-new-chat", daemon=True).start()
 
     def hide_to_tray(self) -> None:
         self.hidden = True
@@ -1050,7 +1162,7 @@ class SkyHudApp:
         self._island_popup_lock = threading.Lock()
         settings = get_settings()
         tts_voice = str(getattr(settings, "tts_voice", "") or DEFAULT_EDGE_VOICE)
-        wake_enabled = bool(getattr(settings, "wake_word_enabled", True))
+        wake_enabled = bool(getattr(settings, "wake_word_enabled", False))
         self.bridge = HudBridge(tts_voice=tts_voice, wake_enabled=wake_enabled)
         self.speaker = NeuralSpeaker(
             voice=tts_voice,
@@ -1067,6 +1179,8 @@ class SkyHudApp:
             on_voice=self.bridge.toggle_native_voice,
             on_overlay=lambda: self.bridge.show_mode("hud"),
             on_close=self.bridge.hide_to_tray,
+            on_wake_toggle=self.bridge.toggle_wake_word,
+            wake_enabled=wake_enabled,
         )
 
         sw, _sh = self.bridge._screen_size()

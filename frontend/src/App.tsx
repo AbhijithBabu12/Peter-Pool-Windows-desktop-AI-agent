@@ -137,6 +137,7 @@ interface PyWebViewBridge {
   ) => Promise<{ speaking?: boolean; msg_id?: string | null; error?: string }>;
   stop_speaking_native?: () => Promise<{ speaking?: boolean }>;
   set_voice_output_pref?: (enabled: boolean) => Promise<{ voice_output?: boolean }>;
+  set_tts_voice?: (voice: string) => Promise<{ tts_voice?: string }>;
   toggle_wake_word?: () => Promise<{ wake_enabled?: boolean; error?: string }>;
   get_voice_prefs?: () => Promise<{
     wake_enabled?: boolean;
@@ -504,6 +505,20 @@ export function App() {
 
   const [voiceOutput, setVoiceOutput] = useState(false);
   const [wakeEnabled, setWakeEnabled] = useState(false);
+  const [voicePresets, setVoicePresets] = useState<Array<{ id: string; label: string; style: string }>>([
+    { id: 'en-US-AndrewNeural', label: 'Andrew — Natural Male (US)', style: 'Natural Assistant' },
+    { id: 'en-GB-OliverNeural', label: 'Oliver — British Male (UK)', style: 'Jarvis / Butler' },
+    { id: 'en-US-ChristopherNeural', label: 'Christopher — Deep Male (US)', style: 'Deep Narrator' },
+    { id: 'en-US-AriaNeural', label: 'Aria — Expressive Female (US)', style: 'Dynamic' },
+    { id: 'en-IN-PrabhatNeural', label: 'Prabhat — Indian Male (IN)', style: 'Natural IN' },
+  ]);
+  const [ttsVoice, setTtsVoice] = useState<string>(() => {
+    try {
+      return localStorage.getItem('pp_tts_voice') || 'en-US-AndrewNeural';
+    } catch {
+      return 'en-US-AndrewNeural';
+    }
+  });
   const [speakingId, setSpeakingId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [listening, setListening] = useState(false);
@@ -598,7 +613,7 @@ export function App() {
       void fetch('/voice/speak', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text }),
+        body: JSON.stringify({ text, voice: ttsVoice }),
         signal: controller.signal,
       })
         .then(async resp => {
@@ -630,8 +645,18 @@ export function App() {
           speakBrowserFallback(text, msgId);
         });
     },
-    [speakBrowserFallback, speakingId, stopSpeaking],
+    [speakBrowserFallback, speakingId, stopSpeaking, ttsVoice],
   );
+
+  const handleVoiceChange = useCallback((nextVoice: string) => {
+    setTtsVoice(nextVoice);
+    try {
+      localStorage.setItem('pp_tts_voice', nextVoice);
+    } catch {
+      // ignore storage failure
+    }
+    void getBridge()?.set_tts_voice?.(nextVoice);
+  }, []);
 
   const handleToggleWakeWord = useCallback(() => {
     const bridge = getBridge();
@@ -911,13 +936,39 @@ export function App() {
     };
   }, [transparentMode, viewMode, running, voiceProcessing, latestAssistantMsg, voiceError, activeReminderAlerts.length, activeAppAlerts.length]);
 
-  // Sync initial native voice preferences (wake word status) on mount
+  // Sync initial native voice preferences (wake word + selected TTS voice) on mount
   useEffect(() => {
+    void api.listVoicePresets().then(res => {
+      if (res.voices?.length) setVoicePresets(res.voices);
+      let saved = '';
+      try {
+        saved = localStorage.getItem('pp_tts_voice') || '';
+      } catch {
+        saved = '';
+      }
+      const chosen = saved || res.default_voice;
+      if (chosen) {
+        setTtsVoice(chosen);
+        void getBridge()?.set_tts_voice?.(chosen);
+      }
+    }).catch(() => {});
+
     const bridge = getBridge();
     if (!bridge?.get_voice_prefs) return;
     void bridge.get_voice_prefs().then(prefs => {
       if (typeof prefs?.wake_enabled === 'boolean') {
         setWakeEnabled(prefs.wake_enabled);
+      }
+      let saved = '';
+      try {
+        saved = localStorage.getItem('pp_tts_voice') || '';
+      } catch {
+        saved = '';
+      }
+      if (saved) {
+        void bridge.set_tts_voice?.(saved);
+      } else if (prefs?.tts_voice) {
+        setTtsVoice(prefs.tts_voice);
       }
     });
   }, []);
@@ -926,6 +977,7 @@ export function App() {
   useEffect(() => {
     const win = window as unknown as {
       __peterPoolSetMode?: (mode: ViewMode) => void;
+      __peterPoolPrepareMode?: (mode: ViewMode) => void;
       __peterPoolNewChat?: () => void;
       __peterPoolLoadConv?: (cid: number) => void;
       __peterPoolVoiceTranscript?: (text: string, autoSpeak?: boolean) => void;
@@ -937,6 +989,16 @@ export function App() {
       __peterPoolReminderTriggered?: (item: ReminderNotification) => void;
       __peterPoolAlertTriggered?: (item: AppAlert) => void;
       __peterPoolAbortRun?: () => void;
+    };
+    win.__peterPoolPrepareMode = (mode: ViewMode) => {
+      document.documentElement.classList.toggle(
+        'transparent-window',
+        transparentMode && mode !== 'console',
+      );
+      if (mode !== viewMode) {
+        setViewMode(mode);
+      }
+      setMorphClass(mode === 'console' ? 'pp-morph-expand-console' : 'pp-morph-expand-hud');
     };
     win.__peterPoolSetMode = (mode: ViewMode) => {
       if (mode === viewMode) {
@@ -1011,6 +1073,7 @@ export function App() {
     };
     return () => {
       delete win.__peterPoolSetMode;
+      delete win.__peterPoolPrepareMode;
       delete win.__peterPoolNewChat;
       delete win.__peterPoolLoadConv;
       delete win.__peterPoolVoiceTranscript;
@@ -1942,11 +2005,25 @@ export function App() {
 
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0 flex-1">
-                      {latestAssistantMsg.modelUsed && (
-                        <span className="mb-1 inline-block rounded-full bg-white/10 px-2 py-0.5 font-mono text-[10px] text-neutral-300">
-                          {latestAssistantMsg.modelUsed}
-                        </span>
-                      )}
+                      <div className="mb-1 flex flex-wrap items-center gap-1.5">
+                        {latestAssistantMsg.modelUsed && (
+                          <span className="inline-block rounded-full bg-white/10 px-2 py-0.5 font-mono text-[10px] text-neutral-300">
+                            {latestAssistantMsg.modelUsed}
+                          </span>
+                        )}
+                        <select
+                          value={ttsVoice}
+                          onChange={e => handleVoiceChange(e.target.value)}
+                          title="Choose spoken reply voice"
+                          className="rounded-full border border-white/[0.08] bg-[#161616] px-2 py-0.5 text-[10px] text-neutral-300 focus:border-white/25 focus:outline-none"
+                        >
+                          {voicePresets.map(v => (
+                            <option key={v.id} value={v.id}>
+                              {v.label.split(' — ')[0]} ({v.style})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
                       <p className="whitespace-pre-wrap text-sm leading-relaxed text-neutral-100">
                         {latestAssistantMsg.content}
                       </p>
@@ -2106,6 +2183,25 @@ export function App() {
                     </div>
                   </div>
                   {renderProviderAndModelControls(true)}
+                  <div className="mt-2.5 border-t border-white/[0.06] pt-2.5">
+                    <label className="mb-1 flex items-center justify-between text-[10px] font-medium text-neutral-400">
+                      <span>Reply Voice</span>
+                      <span className="text-[9px] text-neutral-500">
+                        {voicePresets.find(v => v.id === ttsVoice)?.style ?? 'Neural'}
+                      </span>
+                    </label>
+                    <select
+                      value={ttsVoice}
+                      onChange={e => handleVoiceChange(e.target.value)}
+                      className="w-full rounded-xl border border-white/[0.08] bg-[#121212] px-2.5 py-1.5 text-[11px] text-neutral-200 focus:border-white/25 focus:outline-none"
+                    >
+                      {voicePresets.map(v => (
+                        <option key={v.id} value={v.id}>
+                          {v.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
               </div>
             </aside>
@@ -2162,6 +2258,18 @@ export function App() {
                       <span className="hidden sm:inline">Hey Peter</span>
                     </button>
                   )}
+                  <select
+                    value={ttsVoice}
+                    onChange={e => handleVoiceChange(e.target.value)}
+                    title="Choose spoken reply voice"
+                    className="hidden h-8 rounded-full border border-white/[0.07] bg-[#161616] px-2.5 text-[11px] font-medium text-neutral-300 hover:border-white/[0.18] focus:border-white/25 focus:outline-none lg:inline-block"
+                  >
+                    {voicePresets.map(v => (
+                      <option key={v.id} value={v.id}>
+                        Voice: {v.label.split(' — ')[0]}
+                      </option>
+                    ))}
+                  </select>
                   <button
                     type="button"
                     onClick={() => {

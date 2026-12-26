@@ -188,21 +188,25 @@ class NativeDynamicIsland:
 
     def __init__(
         self,
-        on_new_chat: Callable[[], None],
-        on_voice: Callable[[], None],
-        on_overlay: Callable[[], None],
-        on_close: Callable[[], None],
+        on_new_chat: Callable[[], None] | None = None,
+        on_voice: Callable[[], None] | None = None,
+        on_overlay: Callable[[], None] | None = None,
+        on_close: Callable[[], None] | None = None,
+        on_wake_toggle: Callable[[], None] | None = None,
+        wake_enabled: bool = False,
     ) -> None:
         self.on_new_chat = on_new_chat
         self.on_voice = on_voice
         self.on_overlay = on_overlay
         self.on_close = on_close
+        self.on_wake_toggle = on_wake_toggle
 
         self.hwnd: int = 0
         self.visible: bool = False
         self.compact: bool = False
         self.recording: bool = False
         self.running_task: bool = False
+        self.wake_enabled: bool = bool(wake_enabled)
         self.status_text: str = ""
         self._hover_id: str | None = None
         self._tracking_leave: bool = False
@@ -390,9 +394,13 @@ class NativeDynamicIsland:
         recording: bool | None = None,
         running: bool | None = None,
         status_text: str | None = None,
+        wake_enabled: bool | None = None,
     ) -> None:
         changed = False
         mic_toggled = False
+        if wake_enabled is not None and bool(wake_enabled) != self.wake_enabled:
+            self.wake_enabled = bool(wake_enabled)
+            changed = True
         if recording is not None and recording != self.recording:
             self.recording = recording
             changed = True
@@ -496,7 +504,13 @@ class NativeDynamicIsland:
         d_probe = ImageDraw.Draw(probe_img)
 
         pad_btn_x = int(round(11 * s))
-        new_chat_w = (d_probe.textbbox((0, 0), "New Chat", font=font)[2] - d_probe.textbbox((0, 0), "New Chat", font=font)[0]) + pad_btn_x * 2
+        use_wake_btn = self.on_wake_toggle is not None
+        first_label = "Hey Peter" if use_wake_btn else "New Chat"
+        dot_extra = int(round(11 * s)) if use_wake_btn else 0
+        first_btn_w = (
+            d_probe.textbbox((0, 0), first_label, font=font)[2]
+            - d_probe.textbbox((0, 0), first_label, font=font)[0]
+        ) + pad_btn_x * 2 + dot_extra
         mic_btn_w = int(round(32 * s)) if not self.running_task else int(round(56 * s))
         overlay_w = (d_probe.textbbox((0, 0), "Overlay", font=font)[2] - d_probe.textbbox((0, 0), "Overlay", font=font)[0]) + pad_btn_x * 2
 
@@ -505,7 +519,7 @@ class NativeDynamicIsland:
             pad_x
             + logo_d
             + int(round(7 * s))
-            + new_chat_w
+            + first_btn_w
             + gap
             + mic_btn_w
             + gap
@@ -596,25 +610,49 @@ class NativeDynamicIsland:
             btn_y = (pill_h - btn_h) // 2
             fade_a = max(0.0, min(1.0, 1.0 - (c_t / 0.42)))
 
-            # Button 1: New Chat (flat dark pill)
-            nc_hover = self._hover_id == "new_chat"
+            # Button 1: Hey Peter wake toggle (or fallback New Chat)
+            nc_hover = self._hover_id in ("wake", "new_chat")
+            wake_active = use_wake_btn and self.wake_enabled
             bd.rounded_rectangle(
-                (cursor_x, btn_y, cursor_x + new_chat_w, btn_y + btn_h),
+                (cursor_x, btn_y, cursor_x + first_btn_w, btn_y + btn_h),
                 radius=btn_r,
-                fill=(30, 30, 35, 255) if nc_hover else (16, 16, 19, 255),
-                outline=(68, 68, 76, 255) if nc_hover else (44, 44, 50, 255),
+                fill=(16, 46, 28, 255)
+                if wake_active
+                else ((30, 30, 35, 255) if nc_hover else (16, 16, 19, 255)),
+                outline=(74, 222, 128, 210)
+                if wake_active
+                else ((68, 68, 76, 255) if nc_hover else (44, 44, 50, 255)),
                 width=max(1, ss),
             )
-            nb = bd.textbbox((0, 0), "New Chat", font=font)
+            nb = bd.textbbox((0, 0), first_label, font=font)
+            text_w = nb[2] - nb[0]
+            btn_cy = btn_y + btn_h / 2.0
+            ty_center = int(round(btn_cy - (nb[1] + nb[3]) / 2.0))
+            if use_wake_btn:
+                dot_d = max(4, int(round(5.5 * s)))
+                dot_gap = int(round(6 * s))
+                group_w = dot_d + dot_gap + text_w
+                group_x = cursor_x + (first_btn_w - group_w) / 2.0
+                dot_x = int(round(group_x))
+                dot_y = int(round(btn_cy - dot_d / 2.0))
+                bd.ellipse(
+                    (dot_x, dot_y, dot_x + dot_d, dot_y + dot_d),
+                    fill=(74, 222, 128, 255) if wake_active else (113, 113, 122, 255),
+                )
+                text_cx = group_x + dot_d + dot_gap + text_w / 2.0
+                tx_center = int(round(text_cx - (nb[0] + nb[2]) / 2.0))
+            else:
+                tx_center = int(round(cursor_x + first_btn_w / 2.0 - (nb[0] + nb[2]) / 2.0))
             bd.text(
-                (cursor_x + (new_chat_w - (nb[2] - nb[0])) // 2, btn_y + (btn_h - (nb[3] - nb[1])) // 2 - int(round(1 * s))),
-                "New Chat",
+                (tx_center, ty_center),
+                first_label,
                 font=font,
-                fill=(245, 245, 248, 255),
+                fill=(187, 247, 208, 255) if wake_active else (245, 245, 248, 255),
             )
             if c_t < 0.15:
-                hit_boxes["new_chat"] = (cursor_x // ss, btn_y // ss, (cursor_x + new_chat_w) // ss, (btn_y + btn_h) // ss)
-            cursor_x += new_chat_w + gap
+                hit_key = "wake" if use_wake_btn else "new_chat"
+                hit_boxes[hit_key] = (cursor_x // ss, btn_y // ss, (cursor_x + first_btn_w) // ss, (btn_y + btn_h) // ss)
+            cursor_x += first_btn_w + gap
 
             # Button 2: Uiverse Mic toggle / Stop button
             mic_hover = self._hover_id == "voice"
@@ -629,7 +667,10 @@ class NativeDynamicIsland:
             if self.running_task:
                 sb = bd.textbbox((0, 0), "Stop", font=font)
                 bd.text(
-                    (cursor_x + (mic_btn_w - (sb[2] - sb[0])) // 2, btn_y + (btn_h - (sb[3] - sb[1])) // 2 - int(round(1 * s))),
+                    (
+                        int(round(cursor_x + mic_btn_w / 2.0 - (sb[0] + sb[2]) / 2.0)),
+                        int(round(btn_y + btn_h / 2.0 - (sb[1] + sb[3]) / 2.0)),
+                    ),
                     "Stop",
                     font=font,
                     fill=(255, 255, 255, 255),
@@ -663,7 +704,10 @@ class NativeDynamicIsland:
             )
             ob = bd.textbbox((0, 0), "Overlay", font=font)
             bd.text(
-                (cursor_x + (overlay_w - (ob[2] - ob[0])) // 2, btn_y + (btn_h - (ob[3] - ob[1])) // 2 - int(round(1 * s))),
+                (
+                    int(round(cursor_x + overlay_w / 2.0 - (ob[0] + ob[2]) / 2.0)),
+                    int(round(btn_y + btn_h / 2.0 - (ob[1] + ob[3]) / 2.0)),
+                ),
                 "Overlay",
                 font=font,
                 fill=(245, 245, 248, 255),
@@ -847,6 +891,7 @@ class NativeDynamicIsland:
             self.clear_output()
             return
         fn_map = {
+            "wake": self.on_wake_toggle,
             "new_chat": self.on_new_chat,
             "voice": self.on_voice,
             "overlay": self.on_overlay,

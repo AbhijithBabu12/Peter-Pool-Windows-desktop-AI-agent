@@ -252,6 +252,15 @@ def create_app(
             raise HTTPException(status_code=500, detail=f"Voice transcription error: {exc}") from exc
         return {"text": text}
 
+    @app.get("/voice/voices")
+    def list_voice_presets():
+        from backend.tts import DEFAULT_EDGE_VOICE, VOICE_PRESETS
+
+        return {
+            "voices": VOICE_PRESETS,
+            "default_voice": getattr(settings, "tts_voice", "") or DEFAULT_EDGE_VOICE,
+        }
+
     @app.post("/voice/speak")
     def voice_speak(request: SpeakRequest):
         from backend.tts import DEFAULT_EDGE_VOICE, clean_text_for_speech, synthesize_edge_mp3

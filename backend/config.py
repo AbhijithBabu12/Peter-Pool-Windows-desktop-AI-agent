@@ -63,7 +63,7 @@ class Settings(BaseSettings):
     win_toast_alerts_enabled: bool = Field(default=True, alias="WIN_TOAST_ALERTS_ENABLED")
 
     # Hands-free wake word & neural TTS
-    wake_word_enabled: bool = Field(default=True, alias="WAKE_WORD_ENABLED")
+    wake_word_enabled: bool = Field(default=False, alias="WAKE_WORD_ENABLED")
     tts_voice: str = Field(default="en-US-AndrewNeural", alias="TTS_VOICE")
 
     def resolved_groq_keys(self) -> list[str]:

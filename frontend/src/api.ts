@@ -326,4 +326,9 @@ export const api = {
           : { source: 'gmail', sender: 'GitHub', title: 'Security alert: new sign-in' },
       ),
     }),
+  listVoicePresets: () =>
+    requestJson<{
+      voices: Array<{ id: string; label: string; style: string }>;
+      default_voice: string;
+    }>('/voice/voices'),
 };

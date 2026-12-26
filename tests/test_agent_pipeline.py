@@ -1539,10 +1539,14 @@ def test_dynamic_island_punch_hole_compact_and_expand():
         on_voice=lambda: None,
         on_overlay=lambda: None,
         on_close=lambda: None,
+        on_wake_toggle=lambda: None,
+        wake_enabled=False,
     )
     _, pw_full, ph_full, pill_w_full, pill_h_full, _ = island._render_bitmap()
     assert pill_w_full > pill_h_full
-    assert {"logo", "new_chat", "voice", "overlay", "close"}.issubset(island._hit_boxes.keys())
+    assert {"logo", "wake", "voice", "overlay", "close"}.issubset(island._hit_boxes.keys())
+    island.set_state(wake_enabled=True)
+    assert island.wake_enabled is True
 
     island.set_compact(True, animate=False)
     _, pw_punch, ph_punch, pill_w_punch, pill_h_punch, _ = island._render_bitmap()
@@ -1643,6 +1647,10 @@ def test_wake_phrase_matching_variants():
     from backend.wake_word import matches_wake_phrase
 
     assert matches_wake_phrase("Hey Peter, open Spotify") == "hey peter"
+    assert matches_wake_phrase("Hi Peter, open Spotify") == "hi peter"
+    assert matches_wake_phrase("hi, peter!") == "hi, peter"
+    assert matches_wake_phrase("High Peter check battery") == "high peter"
+    assert matches_wake_phrase("Hi Pete what time is it") == "hey peter"
     assert matches_wake_phrase("hey peter!") == "hey peter"
     assert matches_wake_phrase("A Peter, what time is it") == "hey peter"
     assert matches_wake_phrase("Peter Pool check my mail") == "peter pool"
@@ -1851,6 +1859,22 @@ def test_wake_word_stop_during_boot_releases_mic_and_caps_ambient():
     assert listener.start() is False
     assert listener.enabled is False
     assert listener._stream is None
+
+
+def test_voice_presets_endpoint_and_wake_default_off(isolated_env):
+    _, workspace, db_path = isolated_env
+    settings = Settings(DB_PATH=str(db_path), ALLOWED_DIRECTORIES=str(workspace))
+    assert settings.wake_word_enabled is False
+
+    app = create_app(settings=settings, llm_client=FakeMobileLLM([]), enable_scheduler=False)
+    client = TestClient(app)
+    res = client.get("/voice/voices")
+    assert res.status_code == 200
+    data = res.json()
+    ids = [v["id"] for v in data["voices"]]
+    assert "en-US-AndrewNeural" in ids
+    assert "en-GB-OliverNeural" in ids
+    assert data["default_voice"] == "en-US-AndrewNeural"
 
 
 

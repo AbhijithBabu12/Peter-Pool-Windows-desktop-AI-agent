@@ -16,11 +16,16 @@ WAKE_PHRASES = (
     "hey peter",
     "hey, peter",
     "hi peter",
+    "hi, peter",
+    "high peter",
+    "hay peter",
     "ok peter",
     "okay peter",
     "peter pool",
     "hey peter pool",
+    "hi peter pool",
     "hey jarvis",
+    "hi jarvis",
     "jarvis",
 )
 
@@ -36,8 +41,8 @@ def matches_wake_phrase(text: str) -> str | None:
     for phrase in WAKE_PHRASES:
         if phrase in cleaned:
             return phrase
-    # Handle slight phonetic variants of "Hey Peter" (e.g., "a peter", "hey peta", "hey peeter")
-    if re.search(r"\b(?:hey|hi|a|ok|okay)\s*,?\s*p(?:ee|e)t(?:er|a|re)\b", cleaned):
+    # Handle slight phonetic variants of "Hey/Hi Peter" (e.g., "hi pete", "high peter", "a peter", "hi peta")
+    if re.search(r"\b(?:hey|hi|high|hay|a|ok|okay)\s*,?\s*p(?:ee|e|i)?t(?:er|a|re|e)?\b", cleaned):
         return "hey peter"
     return None
 
