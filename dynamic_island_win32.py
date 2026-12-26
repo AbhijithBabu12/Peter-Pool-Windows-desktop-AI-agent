@@ -16,7 +16,7 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import Callable
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 import win32api
 import win32con
 import win32gui
@@ -104,30 +104,19 @@ def _load_circular_logo(diameter: int) -> Image.Image:
 
 
 def _pil_rgba_to_premultiplied_bgra(img: Image.Image) -> bytes:
-    """Convert RGBA Pillow image to top-down premultiplied BGRA bytes for UpdateLayeredWindow."""
+    """Convert RGBA Pillow image to top-down premultiplied BGRA bytes in native C."""
     if img.mode != "RGBA":
         img = img.convert("RGBA")
     r, g, b, a = img.split()
-    a_bytes = a.tobytes()
-    r_bytes = r.tobytes()
-    g_bytes = g.tobytes()
-    b_bytes = b.tobytes()
-    buf = bytearray(len(a_bytes) * 4)
-    for i, alpha in enumerate(a_bytes):
-        j = i * 4
-        if alpha == 0:
-            continue
-        if alpha == 255:
-            buf[j] = b_bytes[i]
-            buf[j + 1] = g_bytes[i]
-            buf[j + 2] = r_bytes[i]
-            buf[j + 3] = 255
-        else:
-            buf[j] = (b_bytes[i] * alpha) // 255
-            buf[j + 1] = (g_bytes[i] * alpha) // 255
-            buf[j + 2] = (r_bytes[i] * alpha) // 255
-            buf[j + 3] = alpha
-    return bytes(buf)
+    return Image.merge(
+        "RGBA",
+        (
+            ImageChops.multiply(b, a),
+            ImageChops.multiply(g, a),
+            ImageChops.multiply(r, a),
+            a,
+        ),
+    ).tobytes()
 
 
 def _draw_mic_icon(
@@ -227,6 +216,10 @@ class NativeDynamicIsland:
         self._compact_t: float = 0.0
         self._compact_anim_lock = threading.Lock()
         self._compact_gen: int = 0
+        self._morphing_compact: bool = False
+        self._paint_lock = threading.Lock()
+        self._window_alpha: int = 255
+        self._show_gen: int = 0
         self._proc_angle: int = 0
         self._proc_gen: int = 0
         self._proc_lock = threading.Lock()
@@ -288,15 +281,41 @@ class NativeDynamicIsland:
             except Exception:
                 pass
 
-    def show(self) -> None:
+    def show(self, animate: bool = True) -> None:
         self.visible = True
-        if self.hwnd:
+        if not self.hwnd:
+            return
+        if not animate:
+            self._window_alpha = 255
             try:
                 win32gui.PostMessage(self.hwnd, win32con.WM_USER + 50, 1, 0)
             except Exception:
                 pass
+            return
+
+        self._show_gen += 1
+        gen = self._show_gen
+        self._window_alpha = 110
+        try:
+            win32gui.PostMessage(self.hwnd, win32con.WM_USER + 50, 1, 0)
+        except Exception:
+            return
+
+        def _fade_in() -> None:
+            for a in (175, 225, 255):
+                time.sleep(0.018)
+                if gen != self._show_gen or not self.visible or not self.hwnd:
+                    return
+                self._window_alpha = a
+                try:
+                    win32gui.PostMessage(self.hwnd, win32con.WM_USER + 51, 0, 0)
+                except Exception:
+                    break
+
+        threading.Thread(target=_fade_in, daemon=True).start()
 
     def hide(self) -> None:
+        self._show_gen += 1
         self.visible = False
         if self.hwnd:
             try:
@@ -324,6 +343,7 @@ class NativeDynamicIsland:
             with self._compact_anim_lock:
                 self._compact_gen += 1
                 self._compact_t = target
+                self._morphing_compact = False
             if self.hwnd:
                 try:
                     win32gui.PostMessage(self.hwnd, win32con.WM_USER + 51, 0, 0)
@@ -335,23 +355,29 @@ class NativeDynamicIsland:
             self._compact_gen += 1
             gen = self._compact_gen
             start_t = self._compact_t
+            self._morphing_compact = True
 
         def _morph() -> None:
-            steps = 10
-            for idx in range(1, steps + 1):
-                u = idx / steps
-                # Smooth cubic ease-out for silky Pill <-> Punch-Hole transition
-                frac = 1.0 - (1.0 - u) ** 3
+            steps = 9
+            try:
+                for idx in range(1, steps + 1):
+                    u = idx / steps
+                    # Smooth cubic ease-out for silky Pill <-> Punch-Hole transition
+                    frac = 1.0 - (1.0 - u) ** 3
+                    with self._compact_anim_lock:
+                        if gen != self._compact_gen:
+                            return
+                        self._compact_t = start_t + (target - start_t) * frac
+                    if self.hwnd:
+                        try:
+                            win32gui.PostMessage(self.hwnd, win32con.WM_USER + 51, 0, 0)
+                        except Exception:
+                            break
+                    time.sleep(0.014)
+            finally:
                 with self._compact_anim_lock:
-                    if gen != self._compact_gen:
-                        return
-                    self._compact_t = start_t + (target - start_t) * frac
-                if self.hwnd:
-                    try:
-                        win32gui.PostMessage(self.hwnd, win32con.WM_USER + 51, 0, 0)
-                    except Exception:
-                        break
-                time.sleep(0.015)
+                    if gen == self._compact_gen:
+                        self._morphing_compact = False
 
         threading.Thread(target=_morph, daemon=True).start()
 
@@ -544,24 +570,12 @@ class NativeDynamicIsland:
             width=max(1, ss) if outline_col else 0,
         )
 
-        # Circular Peter Pool logo (acts as Punch-Hole / Shrink-Expand button)
-        logo_draw_d = int(round((logo_d + 4 * s) if is_punch else logo_d))
-        logo_x = pill_x0 + ((pill_w - logo_draw_d) // 2 if is_punch else pad_x)
+        # Circular Peter Pool logo continuously interpolated for zero-pop Punch-Hole morph
+        logo_draw_d = max(12, int(round(logo_d + 4 * s * c_t)))
+        logo_x_expanded = pill_x0 + pad_x
+        logo_x_punch = pill_x0 + (pill_w - logo_draw_d) // 2
+        logo_x = int(round(logo_x_expanded + (logo_x_punch - logo_x_expanded) * c_t))
         logo_y = (pill_h - logo_draw_d) // 2
-        canvas.alpha_composite(_load_circular_logo(logo_draw_d), (logo_x, logo_y))
-
-        # Mint rotating processing arc around Punch-Hole or Logo while a prompt is running
-        if self.running_task:
-            with self._proc_lock:
-                ang = self._proc_angle
-            arc_pad = max(2, int(round(1.5 * s)))
-            if is_punch:
-                arc_box = (pill_x0 + arc_pad, arc_pad, pill_x0 + pill_w - 1 - arc_pad, pill_h - 1 - arc_pad)
-            else:
-                arc_box = (logo_x - arc_pad, logo_y - arc_pad, logo_x + logo_draw_d + arc_pad, logo_y + logo_draw_d + arc_pad)
-            arc_w = max(2, int(round(2.0 * s)))
-            d.arc(arc_box, start=ang, end=ang + 115, fill=(74, 222, 128, 255), width=arc_w)
-            d.arc(arc_box, start=ang + 180, end=ang + 235, fill=(74, 222, 128, 120), width=arc_w)
 
         hit_boxes: dict[str, tuple[int, int, int, int]] = {}
         if is_punch:
@@ -575,33 +589,37 @@ class NativeDynamicIsland:
                 pill_h // ss,
             )
 
-        if c_t < 0.22:
+        if c_t < 0.42:
+            btn_layer = Image.new("RGBA", (total_w, total_h), (0, 0, 0, 0))
+            bd = ImageDraw.Draw(btn_layer)
             cursor_x = logo_x + logo_draw_d + int(round(7 * s))
             btn_y = (pill_h - btn_h) // 2
+            fade_a = max(0.0, min(1.0, 1.0 - (c_t / 0.42)))
 
             # Button 1: New Chat (flat dark pill)
             nc_hover = self._hover_id == "new_chat"
-            d.rounded_rectangle(
+            bd.rounded_rectangle(
                 (cursor_x, btn_y, cursor_x + new_chat_w, btn_y + btn_h),
                 radius=btn_r,
                 fill=(30, 30, 35, 255) if nc_hover else (16, 16, 19, 255),
                 outline=(68, 68, 76, 255) if nc_hover else (44, 44, 50, 255),
                 width=max(1, ss),
             )
-            nb = d.textbbox((0, 0), "New Chat", font=font)
-            d.text(
+            nb = bd.textbbox((0, 0), "New Chat", font=font)
+            bd.text(
                 (cursor_x + (new_chat_w - (nb[2] - nb[0])) // 2, btn_y + (btn_h - (nb[3] - nb[1])) // 2 - int(round(1 * s))),
                 "New Chat",
                 font=font,
                 fill=(245, 245, 248, 255),
             )
-            hit_boxes["new_chat"] = (cursor_x // ss, btn_y // ss, (cursor_x + new_chat_w) // ss, (btn_y + btn_h) // ss)
+            if c_t < 0.15:
+                hit_boxes["new_chat"] = (cursor_x // ss, btn_y // ss, (cursor_x + new_chat_w) // ss, (btn_y + btn_h) // ss)
             cursor_x += new_chat_w + gap
 
             # Button 2: Uiverse Mic toggle / Stop button
             mic_hover = self._hover_id == "voice"
             is_alert = self.recording or self.running_task
-            d.rounded_rectangle(
+            bd.rounded_rectangle(
                 (cursor_x, btn_y, cursor_x + mic_btn_w, btn_y + btn_h),
                 radius=btn_r,
                 fill=(195, 34, 34, 255) if is_alert else ((30, 30, 35, 255) if mic_hover else (16, 16, 19, 255)),
@@ -609,8 +627,8 @@ class NativeDynamicIsland:
                 width=max(1, ss),
             )
             if self.running_task:
-                sb = d.textbbox((0, 0), "Stop", font=font)
-                d.text(
+                sb = bd.textbbox((0, 0), "Stop", font=font)
+                bd.text(
                     (cursor_x + (mic_btn_w - (sb[2] - sb[0])) // 2, btn_y + (btn_h - (sb[3] - sb[1])) // 2 - int(round(1 * s))),
                     "Stop",
                     font=font,
@@ -620,7 +638,7 @@ class NativeDynamicIsland:
                 scale_mul, rot_deg = self._mic_transform()
                 mic_col = (255, 255, 255, 255) if (self.recording or mic_hover) else (165, 165, 176, 255)
                 _draw_mic_icon(
-                    canvas,
+                    btn_layer,
                     cursor_x + mic_btn_w // 2,
                     btn_y + btn_h // 2,
                     int(round(14 * s)),
@@ -629,42 +647,74 @@ class NativeDynamicIsland:
                     scale_mul=scale_mul,
                     rotate_deg=rot_deg,
                 )
-                d = ImageDraw.Draw(canvas)
-            hit_boxes["voice"] = (cursor_x // ss, btn_y // ss, (cursor_x + mic_btn_w) // ss, (btn_y + btn_h) // ss)
+                bd = ImageDraw.Draw(btn_layer)
+            if c_t < 0.15:
+                hit_boxes["voice"] = (cursor_x // ss, btn_y // ss, (cursor_x + mic_btn_w) // ss, (btn_y + btn_h) // ss)
             cursor_x += mic_btn_w + gap
 
             # Button 3: Overlay (flat dark pill)
             ov_hover = self._hover_id == "overlay"
-            d.rounded_rectangle(
+            bd.rounded_rectangle(
                 (cursor_x, btn_y, cursor_x + overlay_w, btn_y + btn_h),
                 radius=btn_r,
                 fill=(30, 30, 35, 255) if ov_hover else (16, 16, 19, 255),
                 outline=(68, 68, 76, 255) if ov_hover else (44, 44, 50, 255),
                 width=max(1, ss),
             )
-            ob = d.textbbox((0, 0), "Overlay", font=font)
-            d.text(
+            ob = bd.textbbox((0, 0), "Overlay", font=font)
+            bd.text(
                 (cursor_x + (overlay_w - (ob[2] - ob[0])) // 2, btn_y + (btn_h - (ob[3] - ob[1])) // 2 - int(round(1 * s))),
                 "Overlay",
                 font=font,
                 fill=(245, 245, 248, 255),
             )
-            hit_boxes["overlay"] = (cursor_x // ss, btn_y // ss, (cursor_x + overlay_w) // ss, (btn_y + btn_h) // ss)
+            if c_t < 0.15:
+                hit_boxes["overlay"] = (cursor_x // ss, btn_y // ss, (cursor_x + overlay_w) // ss, (btn_y + btn_h) // ss)
             cursor_x += overlay_w + int(round(7 * s))
 
             # Compact Close (x) tightly placed right after Overlay
             close_x = cursor_x
             close_y = (pill_h - close_d) // 2
             if self._hover_id == "close":
-                d.ellipse((close_x, close_y, close_x + close_d, close_y + close_d), fill=(36, 36, 40, 255))
+                bd.ellipse((close_x, close_y, close_x + close_d, close_y + close_d), fill=(36, 36, 40, 255))
             cx_m = close_x + close_d // 2
             cy_m = close_y + close_d // 2
             arm = int(round(3.5 * s))
             x_col = (245, 245, 248, 255) if self._hover_id == "close" else (155, 155, 165, 240)
             lw = max(1, int(round(1.4 * s)))
-            d.line((cx_m - arm, cy_m - arm, cx_m + arm, cy_m + arm), fill=x_col, width=lw)
-            d.line((cx_m - arm, cy_m + arm, cx_m + arm, cy_m - arm), fill=x_col, width=lw)
-            hit_boxes["close"] = (close_x // ss, close_y // ss, (close_x + close_d) // ss, (close_y + close_d) // ss)
+            bd.line((cx_m - arm, cy_m - arm, cx_m + arm, cy_m + arm), fill=x_col, width=lw)
+            bd.line((cx_m - arm, cy_m + arm, cx_m + arm, cy_m - arm), fill=x_col, width=lw)
+            if c_t < 0.15:
+                hit_boxes["close"] = (close_x // ss, close_y // ss, (close_x + close_d) // ss, (close_y + close_d) // ss)
+
+            # Clip buttons cleanly inside shrinking capsule & apply smooth fade
+            cap_mask = Image.new("L", (total_w, total_h), 0)
+            ImageDraw.Draw(cap_mask).rounded_rectangle(
+                (pill_x0 + 1, 1, pill_x0 + pill_w - 2, pill_h - 2),
+                radius=max(1, (pill_h // 2) - 1),
+                fill=int(round(255 * fade_a)),
+            )
+            br, bg, bb, ba = btn_layer.split()
+            ba = ImageChops.multiply(ba, cap_mask)
+            btn_layer = Image.merge("RGBA", (br, bg, bb, ba))
+            canvas.alpha_composite(btn_layer, (0, 0))
+            d = ImageDraw.Draw(canvas)
+
+        # Draw logo + processing spinner AFTER button fade so logo stays crisp on top
+        canvas.alpha_composite(_load_circular_logo(logo_draw_d), (logo_x, logo_y))
+        if self.running_task:
+            with self._proc_lock:
+                ang = self._proc_angle
+            arc_pad = max(2, int(round(1.5 * s)))
+            arc_box = (
+                pill_x0 + arc_pad if is_punch else logo_x - arc_pad,
+                arc_pad if is_punch else logo_y - arc_pad,
+                pill_x0 + pill_w - 1 - arc_pad if is_punch else logo_x + logo_draw_d + arc_pad,
+                pill_h - 1 - arc_pad if is_punch else logo_y + logo_draw_d + arc_pad,
+            )
+            arc_w = max(2, int(round(2.0 * s)))
+            d.arc(arc_box, start=ang, end=ang + 115, fill=(74, 222, 128, 255), width=arc_w)
+            d.arc(arc_box, start=ang + 180, end=ang + 235, fill=(74, 222, 128, 120), width=arc_w)
 
         # SkyDive-style transparent floating output card directly below the pill
         if bubble_h > 0:
@@ -731,56 +781,57 @@ class NativeDynamicIsland:
     def _paint(self) -> None:
         if not self.hwnd:
             return
-        bgra, new_w, new_h, pill_w_phys, _pill_h, pill_x0_phys = self._render_bitmap()
-        sw = self._screen_width()
-        self._pill_x0_phys = pill_x0_phys
+        with self._paint_lock:
+            bgra, new_w, new_h, pill_w_phys, _pill_h, pill_x0_phys = self._render_bitmap()
+            sw = self._screen_width()
+            self._pill_x0_phys = pill_x0_phys
 
-        if self._pos_x is None:
-            self._pos_x = max(0, (sw - new_w) // 2)
-            self._anchor_left = self._pos_x + pill_x0_phys
-        elif not self._drag_active and self._anchor_left is not None:
-            clamped_pill_left = max(0, min(self._anchor_left, max(0, sw - pill_w_phys)))
-            self._pos_x = max(0, min(clamped_pill_left - pill_x0_phys, max(0, sw - new_w)))
-        self.pw, self.ph = new_w, new_h
+            if self._pos_x is None:
+                self._pos_x = max(0, (sw - new_w) // 2)
+                self._anchor_left = self._pos_x + pill_x0_phys
+            elif not self._drag_active and self._anchor_left is not None:
+                clamped_pill_left = max(0, min(self._anchor_left, max(0, sw - pill_w_phys)))
+                self._pos_x = max(0, min(clamped_pill_left - pill_x0_phys, max(0, sw - new_w)))
+            self.pw, self.ph = new_w, new_h
 
-        bmi = _BITMAPINFOHEADER()
-        bmi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
-        bmi.biWidth = self.pw
-        bmi.biHeight = -self.ph
-        bmi.biPlanes = 1
-        bmi.biBitCount = 32
-        bmi.biCompression = 0
+            bmi = _BITMAPINFOHEADER()
+            bmi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+            bmi.biWidth = self.pw
+            bmi.biHeight = -self.ph
+            bmi.biPlanes = 1
+            bmi.biBitCount = 32
+            bmi.biCompression = 0
 
-        screen_dc = ctypes.windll.user32.GetDC(0)
-        mem_dc = ctypes.windll.gdi32.CreateCompatibleDC(screen_dc)
-        bits_ptr = ctypes.c_void_p()
-        dib = ctypes.windll.gdi32.CreateDIBSection(
-            mem_dc, ctypes.byref(bmi), 0, ctypes.byref(bits_ptr), None, 0
-        )
-        old_bmp = ctypes.windll.gdi32.SelectObject(mem_dc, dib)
-        ctypes.memmove(bits_ptr, bgra, len(bgra))
+            screen_dc = ctypes.windll.user32.GetDC(0)
+            mem_dc = ctypes.windll.gdi32.CreateCompatibleDC(screen_dc)
+            bits_ptr = ctypes.c_void_p()
+            dib = ctypes.windll.gdi32.CreateDIBSection(
+                mem_dc, ctypes.byref(bmi), 0, ctypes.byref(bits_ptr), None, 0
+            )
+            old_bmp = ctypes.windll.gdi32.SelectObject(mem_dc, dib)
+            ctypes.memmove(bits_ptr, bgra, len(bgra))
 
-        pt_dst = wintypes.POINT(self._pos_x, self._pos_y)
-        sz = wintypes.SIZE(self.pw, self.ph)
-        pt_src = wintypes.POINT(0, 0)
-        blend = _BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
+            pt_dst = wintypes.POINT(self._pos_x, self._pos_y)
+            sz = wintypes.SIZE(self.pw, self.ph)
+            pt_src = wintypes.POINT(0, 0)
+            blend = _BLENDFUNCTION(AC_SRC_OVER, 0, max(0, min(255, self._window_alpha)), AC_SRC_ALPHA)
 
-        ctypes.windll.user32.UpdateLayeredWindow(
-            self.hwnd,
-            screen_dc,
-            ctypes.byref(pt_dst),
-            ctypes.byref(sz),
-            mem_dc,
-            ctypes.byref(pt_src),
-            0,
-            ctypes.byref(blend),
-            ULW_ALPHA,
-        )
+            ctypes.windll.user32.UpdateLayeredWindow(
+                self.hwnd,
+                screen_dc,
+                ctypes.byref(pt_dst),
+                ctypes.byref(sz),
+                mem_dc,
+                ctypes.byref(pt_src),
+                0,
+                ctypes.byref(blend),
+                ULW_ALPHA,
+            )
 
-        ctypes.windll.gdi32.SelectObject(mem_dc, old_bmp)
-        ctypes.windll.gdi32.DeleteObject(dib)
-        ctypes.windll.gdi32.DeleteDC(mem_dc)
-        ctypes.windll.user32.ReleaseDC(0, screen_dc)
+            ctypes.windll.gdi32.SelectObject(mem_dc, old_bmp)
+            ctypes.windll.gdi32.DeleteObject(dib)
+            ctypes.windll.gdi32.DeleteDC(mem_dc)
+            ctypes.windll.user32.ReleaseDC(0, screen_dc)
 
     def _hit_test(self, x: int, y: int) -> str | None:
         for btn_id, (x0, y0, x1, y1) in self._hit_boxes.items():
@@ -872,9 +923,10 @@ class NativeDynamicIsland:
             return 0
 
         if msg == win32con.WM_MOVE:
-            r = win32gui.GetWindowRect(hwnd)
-            self._pos_x = r[0]
-            self._pos_y = r[1]
+            if not self._morphing_compact:
+                r = win32gui.GetWindowRect(hwnd)
+                self._pos_x = r[0]
+                self._pos_y = r[1]
             return 0
 
         if msg == win32con.WM_MOUSEMOVE:

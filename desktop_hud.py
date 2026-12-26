@@ -367,7 +367,7 @@ class HudBridge:
         show_window: bool = False,
         content_height: int = 0,
     ) -> None:
-        """Win32 Container Transform morph: smoothly interpolates Pill <-> Overlay <-> Full UI."""
+        """Cleanly hand off between Win32 Dynamic Island and pre-sized Edge WebView2 without DOM squish."""
         win = self._win()
         native = getattr(win, "native", None) if win else None
         if native is None or getattr(native, "IsDisposed", False):
@@ -381,123 +381,41 @@ class HudBridge:
         swp_flags = 0x0004 | 0x0010  # SWP_NOZORDER | SWP_NOACTIVATE
         island = self._island()
 
-        # Determine physical source rect
-        if prev_mode == "mini" and not native.Visible:
-            src_x, src_y, src_w, src_h = self._island_rect(wa_x, wa_w, scale)
-        elif FormWindowState is not None and native.WindowState == FormWindowState.Maximized:
-            src_x, src_y, src_w, src_h = wa_x, wa_y, wa_w, wa_h
-            native.WindowState = FormWindowState.Normal
-            ctypes.windll.user32.SetWindowPos(hwnd, 0, src_x, src_y, src_w, src_h, swp_flags)
-        else:
-            r = win32gui.GetWindowRect(hwnd)
-            src_x, src_y = int(r[0]), int(r[1])
-            src_w, src_h = max(120, int(r[2] - r[0])), max(44, int(r[3] - r[1]))
-
-        # Determine physical destination rect
         if target_mode == "mini":
-            dst_x, dst_y, dst_w, dst_h = self._island_rect(wa_x, wa_w, scale)
-        elif target_mode == "hud":
+            if island is not None:
+                island.show(animate=True)
+            if native.Visible:
+                native.Hide()
+            return
+
+        if target_mode == "hud":
             dst_x, dst_y, dst_w, dst_h = self._hud_rect(wa_x, wa_y, wa_w, scale, content_height or self._hud_content_height)
         else:
             dst_x, dst_y, dst_w, dst_h = wa_x, wa_y, wa_w, wa_h
 
-        if target_mode in ("hud", "console"):
-            native.ShowInTaskbar = True
-            self._apply_window_icon_on_ui(native, hwnd)
-            if FormWindowState is not None and native.WindowState == FormWindowState.Minimized:
-                native.WindowState = FormWindowState.Normal
-            native.TopMost = target_mode == "hud"
-            self._set_dwm_corner(hwnd, DWMWCP_ROUND)
-            if show_window or not native.Visible:
-                ctypes.windll.user32.SetWindowPos(hwnd, 0, src_x, src_y, src_w, src_h, swp_flags)
-                native.Show()
-                native.Activate()
-            if island is not None and prev_mode == "mini":
-                island.hide()
+        if island is not None and island.visible:
+            island.hide()
+        native.ShowInTaskbar = True
+        self._apply_window_icon_on_ui(native, hwnd)
+        if FormWindowState is not None and native.WindowState == FormWindowState.Minimized:
+            native.WindowState = FormWindowState.Normal
+        native.TopMost = target_mode == "hud"
 
-        # Overlay <-> Full UI jumps straight to target bounds so Full UI never squishes inside 560px width
-        if (prev_mode == "hud" and target_mode == "console") or (prev_mode == "console" and target_mode == "hud"):
-            if target_mode == "console":
-                self._set_dwm_corner(hwnd, DWMWCP_DONOTROUND)
-                if FormWindowState is not None:
-                    native.WindowState = FormWindowState.Maximized
-                else:
-                    ctypes.windll.user32.SetWindowPos(hwnd, 0, dst_x, dst_y, dst_w, dst_h, swp_flags)
-            else:
-                if FormWindowState is not None and native.WindowState != FormWindowState.Normal:
-                    native.WindowState = FormWindowState.Normal
-                ctypes.windll.user32.SetWindowPos(hwnd, 0, dst_x, dst_y, dst_w, dst_h, swp_flags)
-                self._set_dwm_corner(hwnd, DWMWCP_ROUND)
-            return
-
-        # Instant settle when source and destination already match
-        if abs(src_x - dst_x) < 4 and abs(src_y - dst_y) < 4 and abs(src_w - dst_w) < 4 and abs(src_h - dst_h) < 4:
-            if target_mode == "mini":
-                if island is not None:
-                    island.show()
-                if native.Visible:
-                    native.Hide()
-            elif target_mode == "console":
-                self._set_dwm_corner(hwnd, DWMWCP_DONOTROUND)
-                if FormWindowState is not None:
-                    native.WindowState = FormWindowState.Maximized
-            return
-
-        try:
-            from System.Windows.Forms import Timer as WinTimer
-        except Exception:
-            WinTimer = None
-
-        if WinTimer is None:
-            ctypes.windll.user32.SetWindowPos(hwnd, 0, dst_x, dst_y, dst_w, dst_h, swp_flags)
-            if target_mode == "mini":
-                if island is not None:
-                    island.show()
-                native.Hide()
-            elif target_mode == "console" and FormWindowState is not None:
-                self._set_dwm_corner(hwnd, DWMWCP_DONOTROUND)
+        if target_mode == "console":
+            self._set_dwm_corner(hwnd, DWMWCP_DONOTROUND)
+            if FormWindowState is not None:
                 native.WindowState = FormWindowState.Maximized
-            return
+            else:
+                ctypes.windll.user32.SetWindowPos(hwnd, 0, dst_x, dst_y, dst_w, dst_h, swp_flags)
+        else:
+            if FormWindowState is not None and native.WindowState != FormWindowState.Normal:
+                native.WindowState = FormWindowState.Normal
+            ctypes.windll.user32.SetWindowPos(hwnd, 0, dst_x, dst_y, dst_w, dst_h, swp_flags)
+            self._set_dwm_corner(hwnd, DWMWCP_ROUND)
 
-        duration_s = 0.175
-        start_ts = time.perf_counter()
-        self._morphing = True
-        timer = WinTimer()
-        timer.Interval = 14
-        self._morph_timer = timer
-
-        def _on_tick(_sender: object, _args: object) -> None:
-            t = min(1.0, (time.perf_counter() - start_ts) / duration_s)
-            # Smooth cubic ease-out
-            e = 1.0 - (1.0 - t) ** 3
-            cx = int(round(src_x + (dst_x - src_x) * e))
-            cy = int(round(src_y + (dst_y - src_y) * e))
-            cw = max(120, int(round(src_w + (dst_w - src_w) * e)))
-            ch = max(44, int(round(src_h + (dst_h - src_h) * e)))
-            ctypes.windll.user32.SetWindowPos(hwnd, 0, cx, cy, cw, ch, swp_flags)
-
-            if t >= 1.0:
-                self._stop_morph_timer_on_ui()
-                if target_mode == "mini":
-                    if island is not None:
-                        island.show()
-                    if native.Visible:
-                        native.Hide()
-                elif target_mode == "hud":
-                    if self._hud_content_height > 0:
-                        self._apply_geometry_on_ui(
-                            "hud",
-                            False,
-                            show_window=False,
-                            content_height=self._hud_content_height,
-                        )
-                elif target_mode == "console":
-                    self._set_dwm_corner(hwnd, DWMWCP_DONOTROUND)
-                    if FormWindowState is not None:
-                        native.WindowState = FormWindowState.Maximized
-
-        timer.Tick += _on_tick
-        timer.Start()
+        if show_window or not native.Visible:
+            native.Show()
+            native.Activate()
 
     def _apply_geometry_on_ui(
         self,

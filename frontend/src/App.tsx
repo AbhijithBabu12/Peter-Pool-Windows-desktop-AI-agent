@@ -430,18 +430,18 @@ export function App() {
       if (target === viewMode) return;
 
       if (target === 'mini') {
-        setMorphClass('pp-morph-contract-pill');
-        morphTimerRef.current = window.setTimeout(() => {
-          setMorphClass('');
-          setViewMode('mini');
-        }, 70);
+        if (transparentMode) {
+          getBridge()?.set_mode?.('mini', false, 0);
+          return;
+        }
+        setViewMode('mini');
         return;
       }
 
       setViewMode(target);
       setMorphClass(target === 'console' ? 'pp-morph-expand-console' : 'pp-morph-expand-hud');
     },
-    [viewMode],
+    [transparentMode, viewMode],
   );
 
   const [health, setHealth] = useState<HealthResponse | null>(null);
