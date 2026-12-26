@@ -483,6 +483,14 @@ class HudBridge:
                         island.show()
                     if native.Visible:
                         native.Hide()
+                elif target_mode == "hud":
+                    if self._hud_content_height > 0:
+                        self._apply_geometry_on_ui(
+                            "hud",
+                            False,
+                            show_window=False,
+                            content_height=self._hud_content_height,
+                        )
                 elif target_mode == "console":
                     self._set_dwm_corner(hwnd, DWMWCP_DONOTROUND)
                     if FormWindowState is not None:
@@ -554,10 +562,10 @@ class HudBridge:
 
     def set_hud_height(self, height: int) -> None:
         clamped = max(180, min(540, int(height)))
-        if abs(clamped - self._hud_content_height) < 2 and self._last_geom == ("hud", False, clamped):
-            return
         self._hud_content_height = clamped
         if self.mode != "hud" or self.hidden or self._morphing:
+            return
+        if self._last_geom == ("hud", False, clamped):
             return
         self._last_geom = ("hud", False, clamped)
         self._run_on_ui(
@@ -732,10 +740,28 @@ class HudBridge:
                     if self._win() is not None:
                         self._eval_js(f"window.__peterPoolVoicePartial?.({json.dumps(partial)})")
 
+    def sync_run_state(self, running: bool, status_text: str = "") -> None:
+        """Mirror active Overlay/Full-UI prompt progress & output onto Dynamic Island / Punch-Hole."""
+        island = self._island()
+        if island is None or self._recording:
+            return
+        if running:
+            island.set_state(running=True, status_text=status_text.strip() or "Thinking...")
+        elif status_text.strip():
+            island.set_state(running=False, status_text=status_text.strip())
+        elif island.running_task:
+            island.set_state(running=False)
+
     def toggle_native_voice(self) -> dict[str, object]:
         if self._recording:
             self._finish_voice()
             return {"recording": False}
+
+        island = self._island()
+        if island is not None and island.running_task:
+            self._eval_js("window.__peterPoolAbortRun?.()")
+            island.set_state(running=False, status_text="Stopped.")
+            return {"recording": False, "stopped": True}
 
         now = time.monotonic()
         with self._voice_lock:

@@ -77,7 +77,13 @@ def _load_font(size_px: int, bold: bool = False) -> ImageFont.FreeTypeFont | Ima
     return ImageFont.load_default()
 
 
+_LOGO_CACHE: dict[int, Image.Image] = {}
+
+
 def _load_circular_logo(diameter: int) -> Image.Image:
+    cached = _LOGO_CACHE.get(diameter)
+    if cached is not None:
+        return cached
     for path in LOGO_CANDIDATES:
         if path.is_file():
             try:
@@ -87,11 +93,13 @@ def _load_circular_logo(diameter: int) -> Image.Image:
                 ImageDraw.Draw(mask).ellipse((inset, inset, diameter - 1 - inset, diameter - 1 - inset), fill=255)
                 out = Image.new("RGBA", (diameter, diameter), (0, 0, 0, 0))
                 out.paste(src, (0, 0), mask)
+                _LOGO_CACHE[diameter] = out
                 return out
             except Exception:
                 pass
     fallback = Image.new("RGBA", (diameter, diameter), (0, 0, 0, 0))
     ImageDraw.Draw(fallback).ellipse((0, 0, diameter - 1, diameter - 1), fill=(220, 38, 38, 255))
+    _LOGO_CACHE[diameter] = fallback
     return fallback
 
 
@@ -187,6 +195,7 @@ class NativeDynamicIsland:
 
     LOGICAL_H = 44
     BUBBLE_MAX_W = 340
+    VISIBLE_LINES = 6
 
     def __init__(
         self,
@@ -218,6 +227,11 @@ class NativeDynamicIsland:
         self._compact_t: float = 0.0
         self._compact_anim_lock = threading.Lock()
         self._compact_gen: int = 0
+        self._proc_angle: int = 0
+        self._proc_gen: int = 0
+        self._proc_lock = threading.Lock()
+        self._scroll_line: int = 0
+        self._max_scroll: int = 0
 
         # Drag / click disambiguation state
         self._drag_active: bool = False
@@ -323,7 +337,11 @@ class NativeDynamicIsland:
             start_t = self._compact_t
 
         def _morph() -> None:
-            for frac in (0.35, 0.72, 1.0):
+            steps = 10
+            for idx in range(1, steps + 1):
+                u = idx / steps
+                # Smooth cubic ease-out for silky Pill <-> Punch-Hole transition
+                frac = 1.0 - (1.0 - u) ** 3
                 with self._compact_anim_lock:
                     if gen != self._compact_gen:
                         return
@@ -333,7 +351,7 @@ class NativeDynamicIsland:
                         win32gui.PostMessage(self.hwnd, win32con.WM_USER + 51, 0, 0)
                     except Exception:
                         break
-                time.sleep(0.028)
+                time.sleep(0.015)
 
         threading.Thread(target=_morph, daemon=True).start()
 
@@ -353,12 +371,26 @@ class NativeDynamicIsland:
             self.recording = recording
             changed = True
             mic_toggled = True
+        started_proc = False
+        stopped_proc = False
         if running is not None and running != self.running_task:
             self.running_task = running
             changed = True
+            if running:
+                started_proc = True
+            else:
+                stopped_proc = True
         if status_text is not None and status_text != self.status_text:
             self.status_text = status_text.strip()
+            if not self.running_task:
+                self._scroll_line = 0
             changed = True
+
+        if stopped_proc:
+            with self._proc_lock:
+                self._proc_gen += 1
+        if started_proc:
+            self._trigger_processing_loop()
 
         if mic_toggled:
             self._trigger_mic_keyframes()
@@ -367,6 +399,29 @@ class NativeDynamicIsland:
                 win32gui.PostMessage(self.hwnd, win32con.WM_USER + 51, 0, 0)
             except Exception:
                 pass
+
+    def _trigger_processing_loop(self) -> None:
+        """Drive a smooth ~33 FPS mint arc spinner around the Punch-Hole / Logo while running."""
+        if not self.hwnd:
+            return
+        with self._proc_lock:
+            self._proc_gen += 1
+            gen = self._proc_gen
+
+        def _spin() -> None:
+            while self.running_task:
+                with self._proc_lock:
+                    if gen != self._proc_gen or not self.running_task:
+                        return
+                    self._proc_angle = (self._proc_angle + 11) % 360
+                if self.hwnd:
+                    try:
+                        win32gui.PostMessage(self.hwnd, win32con.WM_USER + 51, 0, 0)
+                    except Exception:
+                        break
+                time.sleep(0.03)
+
+        threading.Thread(target=_spin, daemon=True).start()
 
     def _trigger_mic_keyframes(self) -> None:
         """Play the 0.45s Uiverse keyframes-fill bounce (0 -> -10deg 1.2x -> 1.0x) on toggle."""
@@ -439,24 +494,32 @@ class NativeDynamicIsland:
         punch_d = pill_h
         pill_w = int(round(full_pill_w + (punch_d - full_pill_w) * c_t))
 
-        # Optional SkyDive-style transparent floating output card below the pill / punch-hole
+        # Optional SkyDive-style transparent scrollable output card below pill / punch-hole
         bubble_w = 0
         bubble_h = 0
         gap_y = int(round(8 * s))
         out_font = _load_font(int(round(12 * s)), bold=False)
         wrapped_lines: list[str] = []
+        total_lines = 0
         if self.status_text:
             bubble_w = max(pill_w, int(round(self.BUBBLE_MAX_W * s)))
-            max_chars = 42
+            max_chars = 41
             raw_lines: list[str] = []
             for para in self.status_text.splitlines():
                 raw_lines.extend(textwrap.wrap(para, width=max_chars) or [""])
-            wrapped_lines = raw_lines[:5]
-            if len(raw_lines) > 5 and wrapped_lines:
-                wrapped_lines[-1] = wrapped_lines[-1][: max(0, max_chars - 3)] + "..."
+            total_lines = len(raw_lines)
+            self._max_scroll = max(0, total_lines - self.VISIBLE_LINES)
+            if self.running_task:
+                self._scroll_line = self._max_scroll
+            else:
+                self._scroll_line = max(0, min(self._scroll_line, self._max_scroll))
+            wrapped_lines = raw_lines[self._scroll_line : self._scroll_line + self.VISIBLE_LINES]
             line_h = int(round(16.5 * s))
             bubble_pad_y = int(round(10 * s))
             bubble_h = bubble_pad_y * 2 + max(1, len(wrapped_lines)) * line_h
+        else:
+            self._max_scroll = 0
+            self._scroll_line = 0
 
         total_w = max(pill_w, bubble_w)
         total_h = pill_h + ((gap_y + bubble_h) if bubble_h > 0 else 0)
@@ -468,9 +531,9 @@ class NativeDynamicIsland:
         # Borderless pure black capsule or circular Punch-Hole (melts into desktop)
         is_punch = c_t >= 0.85
         outline_col = None
-        if self.recording or self.running_task:
+        if self.recording:
             outline_col = (239, 68, 68, 220)
-        elif is_punch and self.status_text:
+        elif is_punch and self.status_text and not self.running_task:
             outline_col = (52, 211, 153, 190)
 
         d.rounded_rectangle(
@@ -486,6 +549,19 @@ class NativeDynamicIsland:
         logo_x = pill_x0 + ((pill_w - logo_draw_d) // 2 if is_punch else pad_x)
         logo_y = (pill_h - logo_draw_d) // 2
         canvas.alpha_composite(_load_circular_logo(logo_draw_d), (logo_x, logo_y))
+
+        # Mint rotating processing arc around Punch-Hole or Logo while a prompt is running
+        if self.running_task:
+            with self._proc_lock:
+                ang = self._proc_angle
+            arc_pad = max(2, int(round(1.5 * s)))
+            if is_punch:
+                arc_box = (pill_x0 + arc_pad, arc_pad, pill_x0 + pill_w - 1 - arc_pad, pill_h - 1 - arc_pad)
+            else:
+                arc_box = (logo_x - arc_pad, logo_y - arc_pad, logo_x + logo_draw_d + arc_pad, logo_y + logo_draw_d + arc_pad)
+            arc_w = max(2, int(round(2.0 * s)))
+            d.arc(arc_box, start=ang, end=ang + 115, fill=(74, 222, 128, 255), width=arc_w)
+            d.arc(arc_box, start=ang + 180, end=ang + 235, fill=(74, 222, 128, 120), width=arc_w)
 
         hit_boxes: dict[str, tuple[int, int, int, int]] = {}
         if is_punch:
@@ -608,6 +684,27 @@ class NativeDynamicIsland:
             line_h = int(round(16.5 * s))
             for idx, line in enumerate(wrapped_lines):
                 d.text((tx0, ty0 + idx * line_h), line, font=out_font, fill=(240, 240, 245, 255))
+
+            # Subtle scrollbar indicator when output overflows visible lines
+            if total_lines > self.VISIBLE_LINES:
+                sb_x = bx1 - int(round(5 * s))
+                sb_top = by0 + int(round(24 * s))
+                sb_bot = by1 - int(round(10 * s))
+                if sb_bot > sb_top + 6:
+                    track_h = sb_bot - sb_top
+                    d.rounded_rectangle(
+                        (sb_x - max(1, ss // 2), sb_top, sb_x + max(1, ss // 2), sb_bot),
+                        radius=max(1, ss),
+                        fill=(255, 255, 255, 28),
+                    )
+                    thumb_h = max(int(round(12 * s)), int(round(track_h * (self.VISIBLE_LINES / total_lines))))
+                    ratio = self._scroll_line / max(1, self._max_scroll)
+                    thumb_y = sb_top + int(round((track_h - thumb_h) * ratio))
+                    d.rounded_rectangle(
+                        (sb_x - max(1, ss // 2), thumb_y, sb_x + max(1, ss // 2), thumb_y + thumb_h),
+                        radius=max(1, ss),
+                        fill=(180, 180, 195, 165),
+                    )
 
             # Subtle dismiss (x) on output bubble
             lw = max(1, int(round(1.4 * s)))
@@ -855,6 +952,16 @@ class NativeDynamicIsland:
             self._drag_active = False
             self._drag_moved = False
             self._drag_hit = None
+            return 0
+
+        if msg == win32con.WM_MOUSEWHEEL:
+            if self._max_scroll > 0:
+                delta = ctypes.c_int16((wparam >> 16) & 0xFFFF).value
+                step = -2 if delta > 0 else 2
+                next_scroll = max(0, min(self._scroll_line + step, self._max_scroll))
+                if next_scroll != self._scroll_line:
+                    self._scroll_line = next_scroll
+                    self._paint()
             return 0
 
         if msg == win32con.WM_CLOSE:

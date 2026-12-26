@@ -127,6 +127,7 @@ function isTransparentQuery(): boolean {
 interface PyWebViewBridge {
   set_mode?: (mode: string, expandedHeight?: boolean, contentHeight?: number) => void;
   set_hud_height?: (height: number) => void;
+  sync_run_state?: (running: boolean, statusText: string) => void;
   hide_to_tray?: () => void;
   minimize_window?: () => void;
   toggle_native_voice?: () => Promise<{ recording?: boolean; error?: string }>;
@@ -462,6 +463,8 @@ export function App() {
   const [input, setInput] = useState('');
   const [running, setRunning] = useState(false);
   const [liveStage, setLiveStage] = useState<{ agent: string; message: string } | null>(null);
+  const [liveReply, setLiveReply] = useState('');
+  const [liveModelUsed, setLiveModelUsed] = useState('');
   const [liveSteps, setLiveSteps] = useState<StepResult[]>([]);
 
   const [rightTab, setRightTab] = useState<RightTab>('alerts');
@@ -789,9 +792,15 @@ export function App() {
     };
 
     pushHeight();
+    const rafId = window.requestAnimationFrame(pushHeight);
+    const settleTimer = window.setTimeout(pushHeight, 220);
     const ro = new ResizeObserver(() => pushHeight());
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(settleTimer);
+      ro.disconnect();
+    };
   }, [transparentMode, viewMode, running, latestAssistantMsg, voiceError, activeReminderAlerts.length, activeAppAlerts.length]);
 
   // Listen for native desktop_hud hooks (mode changes from tray/hotkey & native voice transcripts)
@@ -805,6 +814,7 @@ export function App() {
       __peterPoolVoiceState?: (active: boolean, err?: string) => void;
       __peterPoolReminderTriggered?: (item: ReminderNotification) => void;
       __peterPoolAlertTriggered?: (item: AppAlert) => void;
+      __peterPoolAbortRun?: () => void;
     };
     win.__peterPoolSetMode = (mode: ViewMode) => {
       if (mode === viewMode) {
@@ -856,6 +866,9 @@ export function App() {
         pushAppAlerts([item], false);
       }
     };
+    win.__peterPoolAbortRun = () => {
+      handleStopRunning();
+    };
     return () => {
       delete win.__peterPoolSetMode;
       delete win.__peterPoolNewChat;
@@ -865,8 +878,44 @@ export function App() {
       delete win.__peterPoolVoiceState;
       delete win.__peterPoolReminderTriggered;
       delete win.__peterPoolAlertTriggered;
+      delete win.__peterPoolAbortRun;
     };
   });
+
+  const wasRunningSyncRef = useRef(false);
+  const syncThrottleTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    const bridge = getBridge();
+    if (!bridge?.sync_run_state) return;
+    if (syncThrottleTimerRef.current !== null) {
+      window.clearTimeout(syncThrottleTimerRef.current);
+      syncThrottleTimerRef.current = null;
+    }
+    if (running) {
+      wasRunningSyncRef.current = true;
+      const statusText = liveReply
+        ? liveReply
+        : liveStage?.message
+          ? `${(liveStage.agent || 'agent').toUpperCase()}: ${liveStage.message}`
+          : 'Thinking...';
+      if (liveReply) {
+        syncThrottleTimerRef.current = window.setTimeout(() => {
+          bridge.sync_run_state?.(true, statusText);
+        }, 45);
+      } else {
+        bridge.sync_run_state(true, statusText);
+      }
+    } else if (wasRunningSyncRef.current) {
+      wasRunningSyncRef.current = false;
+      bridge.sync_run_state(false, latestAssistantMsg?.content ?? '');
+    }
+    return () => {
+      if (syncThrottleTimerRef.current !== null) {
+        window.clearTimeout(syncThrottleTimerRef.current);
+        syncThrottleTimerRef.current = null;
+      }
+    };
+  }, [running, liveStage, liveReply, latestAssistantMsg]);
 
   const switchProviderOrModel = async (choice: ProviderChoice, modelOverride?: string) => {
     setSwitchingProvider(true);
@@ -940,6 +989,8 @@ export function App() {
     }
     setRunning(false);
     setLiveStage(null);
+    setLiveReply('');
+    setLiveModelUsed('');
     setLiveSteps([]);
     setMessages(prev => [
       ...prev,
@@ -991,6 +1042,8 @@ export function App() {
       ]);
       setRunning(true);
       setLiveStage({ agent: 'triage', message: 'Routing...' });
+      setLiveReply('');
+      setLiveModelUsed('');
       setLiveSteps([]);
 
       const controller = new AbortController();
@@ -1003,6 +1056,9 @@ export function App() {
           evt => {
             if (evt.type === 'stage') {
               setLiveStage({ agent: evt.agent, message: evt.message });
+            } else if (evt.type === 'token') {
+              setLiveReply(prev => prev + evt.delta);
+              if (evt.model_used) setLiveModelUsed(evt.model_used);
             } else if (evt.type === 'step') {
               setLiveSteps(prev => [...prev, evt.step]);
             }
@@ -1042,6 +1098,8 @@ export function App() {
         abortRef.current = null;
         setRunning(false);
         setLiveStage(null);
+        setLiveReply('');
+        setLiveModelUsed('');
         setLiveSteps([]);
       }
     },
@@ -1688,16 +1746,22 @@ export function App() {
               </div>
               {/* Unified Status / Reply Section inside exact HUD bounds */}
               {running && (
-                <div className="border-t border-white/[0.08] bg-[#111111] px-4 py-2.5 text-xs text-neutral-200">
+                <div className="max-h-[210px] overflow-y-auto border-t border-white/[0.08] bg-[#111111] px-4 py-2.5 text-xs text-neutral-200">
                   <div className="flex min-w-0 items-center gap-2">
-                    <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-white" />
+                    <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-emerald-400" />
                     <span className="shrink-0 rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-neutral-200">
                       {liveStage?.agent ?? 'agent'}
                     </span>
                     <span className="truncate text-neutral-300">
-                      {liveStage?.message ?? 'Running...'}
+                      {liveModelUsed || liveStage?.message || 'Running...'}
                     </span>
                   </div>
+                  {liveReply && (
+                    <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-neutral-100">
+                      {liveReply}
+                      <span className="ml-1 inline-block h-3.5 w-1.5 animate-pulse rounded-sm bg-emerald-400 align-middle" />
+                    </p>
+                  )}
                 </div>
               )}
 
@@ -2266,6 +2330,21 @@ export function App() {
                             Stop
                           </button>
                         </div>
+                        {liveReply && (
+                          <div className="rounded-xl border border-white/[0.06] bg-[#121212] px-3.5 py-2.5 text-sm leading-relaxed text-neutral-100">
+                            {liveModelUsed && (
+                              <div className="mb-1">
+                                <span className="rounded-full bg-white/[0.06] px-2 py-0.5 font-mono text-[10px] text-neutral-400">
+                                  {liveModelUsed}
+                                </span>
+                              </div>
+                            )}
+                            <p className="whitespace-pre-wrap">
+                              {liveReply}
+                              <span className="ml-1 inline-block h-3.5 w-1.5 animate-pulse rounded-sm bg-emerald-400 align-middle" />
+                            </p>
+                          </div>
+                        )}
                         {liveSteps.length > 0 && (
                           <div className="space-y-1.5">
                             {liveSteps.map((step, idx) => (

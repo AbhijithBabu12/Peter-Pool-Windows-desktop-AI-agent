@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Iterator
 
 from openai import OpenAI
 
@@ -321,3 +321,66 @@ class ModelRouter:
             json_mode=json_mode,
         )
         return text
+
+    def stream_with_meta(
+        self,
+        tier: str,
+        messages: list[dict[str, str]],
+        max_tokens: int = 600,
+        temperature: float = 0.4,
+    ) -> Iterator[tuple[str, str]]:
+        """Stream token deltas with provider/key failover, yielding (delta, 'provider · model')."""
+        if tier == "smart" and self._smart_client is not None:
+            for client, model_name in self._candidate_clients():
+                label_provider = (
+                    "gemini"
+                    if "generativelanguage.googleapis.com" in str(client.base_url)
+                    else ("groq" if "groq.com" in str(client.base_url) else "smart")
+                )
+                label = f"{label_provider} · {model_name}"
+                emitted_any = False
+                try:
+                    stream = client.chat.completions.create(
+                        model=model_name,
+                        messages=messages,
+                        max_tokens=max(max_tokens, 1024),
+                        temperature=temperature,
+                        stream=True,
+                    )
+                    for chunk in stream:
+                        choices = getattr(chunk, "choices", None) or []
+                        if not choices:
+                            continue
+                        delta = getattr(choices[0], "delta", None)
+                        text = getattr(delta, "content", None) or ""
+                        if text:
+                            emitted_any = True
+                            yield text, label
+                    if emitted_any:
+                        return
+                except Exception:
+                    if emitted_any:
+                        return
+                    continue
+
+        local_name = self.local.model.split("/")[-1].split("\\")[-1]
+        local_label = f"note9 · {local_name}"
+        if isinstance(self.local, MobileLLM):
+            for chunk in self.local.stream(
+                messages=messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+            ):
+                if chunk:
+                    yield chunk, local_label
+            return
+
+        # Test doubles implement deterministic complete() scripts
+        full = self.local.complete(
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            json_mode=False,
+        )
+        if full:
+            yield full, local_label

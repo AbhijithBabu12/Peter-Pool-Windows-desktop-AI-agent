@@ -24,6 +24,7 @@ export interface ModelConfigStatus {
 
 export type AgentStreamEvent =
   | { type: 'stage'; agent: string; message: string }
+  | { type: 'token'; delta: string; model_used?: string }
   | { type: 'step'; step: StepResult }
   | { type: 'done'; result: AgentRunResponse }
   | { type: 'error'; error: string };

@@ -1550,9 +1550,59 @@ def test_dynamic_island_punch_hole_compact_and_expand():
     assert pw_punch == ph_punch
     assert list(island._hit_boxes.keys()) == ["logo"]
 
+    # Processing spinner + bottom output bubble render in Punch-Hole and Island modes
+    island.set_state(running=True, status_text="PLANNER: Working...")
+    _, pw_proc, ph_proc, _, _, _ = island._render_bitmap()
+    assert ph_proc > pill_h_punch
+    assert pw_proc > pw_punch
+    island.set_state(running=False, status_text="Opened Spotify.")
+
     island.set_compact(False, animate=False)
-    _, _, _, pill_w_restored, _, _ = island._render_bitmap()
+    _, _, ph_full_out, pill_w_restored, pill_h_restored, _ = island._render_bitmap()
     assert pill_w_restored == pill_w_full
+    assert ph_full_out > pill_h_restored
+
+    # Long output populates scroll bounds and resets on new output
+    long_text = "\n".join(f"Line {i}: details about task output" for i in range(1, 12))
+    island.set_state(running=False, status_text=long_text)
+    island._render_bitmap()
+    assert island._max_scroll > 0
+    island._scroll_line = 2
+    island._render_bitmap()
+    assert island._scroll_line == 2
+    island.set_state(status_text="Short reset")
+    assert island._scroll_line == 0
+
+
+def test_agent_stream_live_tokens_and_markdown_sanitization(isolated_env, monkeypatch):
+    _, workspace, db_path = isolated_env
+    settings = Settings(DB_PATH=str(db_path), ALLOWED_DIRECTORIES=str(workspace))
+    app = create_app(settings=settings, llm_client=FakeMobileLLM([]), enable_scheduler=False)
+
+    # Simulate split '**' chunks arriving from Groq/Gemini streaming
+    def _fake_stream(tier, messages, max_tokens=600, temperature=0.4):
+        for chunk in ("*", "*System", "*&", " Apps**", "\n- `open_application`"):
+            yield chunk, "groq · test-stream"
+
+    monkeypatch.setattr(app.state.controller.router, "stream_with_meta", _fake_stream)
+    client = TestClient(app)
+
+    with client.stream("POST", "/agent/stream", json={"message": "what functions can you preform"}) as resp:
+        assert resp.status_code == 200
+        events = []
+        for line in resp.iter_lines():
+            if line.startswith("data: "):
+                events.append(json.loads(line[6:]))
+
+    tokens = [e["delta"] for e in events if e.get("type") == "token"]
+    done_evts = [e for e in events if e.get("type") == "done"]
+    assert len(tokens) >= 2
+    assert "**" not in "".join(tokens)
+    assert "`" not in "".join(tokens)
+    assert len(done_evts) == 1
+    assert "**" not in done_evts[0]["result"]["reply"]
+    assert "System" in done_evts[0]["result"]["reply"]
+
 
 
 
