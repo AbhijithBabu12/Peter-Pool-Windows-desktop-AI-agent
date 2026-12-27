@@ -1877,6 +1877,32 @@ def test_voice_presets_endpoint_and_wake_default_off(isolated_env):
     assert data["default_voice"] == "en-US-AndrewNeural"
 
 
+def test_soft_wake_chime_amplitude_and_punch_hole_wake_indicator():
+    import numpy as np
+    from backend.tts import build_soft_wake_chime_pcm
+    from dynamic_island_win32 import NativeDynamicIsland
+
+    # Soft wake chime: smooth fade-in/out to 0 at ends (zero click) and low <=4% peak volume
+    pcm = build_soft_wake_chime_pcm(sample_rate=44100, channels=2)
+    assert pcm.ndim == 2 and pcm.shape[1] == 2
+    assert int(np.max(np.abs(pcm))) <= 1400
+    assert int(np.max(np.abs(pcm[:8]))) <= 20
+    assert int(np.max(np.abs(pcm[-8:]))) <= 20
+
+    # Punch-Hole accepts wake_enabled + right-click on_wake_toggle callback cleanly
+    toggled = []
+    island = NativeDynamicIsland(
+        on_wake_toggle=lambda: toggled.append(True),
+        wake_enabled=True,
+    )
+    island.set_compact(True, animate=False)
+    assert island.compact is True
+    assert island.wake_enabled is True
+    island._render_bitmap()
+    assert list(island._hit_boxes.keys()) == ["logo"]
+
+
+
 
 
 

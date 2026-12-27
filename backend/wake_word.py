@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import deque
 import io
 from pathlib import Path
+import queue
 import re
 import threading
 import time
@@ -84,6 +85,7 @@ class WakeWordListener:
         self._stop_event = threading.Event()
         self._stream_lock = threading.RLock()
         self._stream: Any = None
+        self._rx_queue: queue.SimpleQueue[tuple[np.ndarray, float] | None] | None = None
         self._oww: Any = None
         self._whisper: Any = None
         self._whisper_lock = threading.Lock()
@@ -266,6 +268,13 @@ class WakeWordListener:
             self._speech_frames = 0
 
     def _close_stream_locked(self) -> None:
+        rx_q = self._rx_queue
+        self._rx_queue = None
+        if rx_q is not None:
+            try:
+                rx_q.put_nowait(None)
+            except Exception:
+                pass
         stream = self._stream
         self._stream = None
         if stream is not None:
@@ -307,9 +316,29 @@ class WakeWordListener:
             try:
                 import sounddevice as sd
 
+                rx_q: queue.SimpleQueue[tuple[np.ndarray, float] | None] = queue.SimpleQueue()
+                self._rx_queue = rx_q
+
+                def _audio_worker() -> None:
+                    while True:
+                        item = rx_q.get()
+                        if item is None:
+                            break
+                        mono, ts = item
+                        try:
+                            self._process_chunk(mono, ts)
+                        except Exception:
+                            pass
+
+                threading.Thread(target=_audio_worker, name="wake-audio-loop", daemon=True).start()
+
                 def _cb(indata, _frames, _time_info, _status) -> None:
-                    mono = indata[:, 0] if indata.ndim > 1 else indata
-                    self._process_chunk(mono, time.monotonic())
+                    # Strictly non-blocking enqueue; never run ONNX or close streams inside PortAudio C thread
+                    try:
+                        mono = (indata[:, 0] if indata.ndim > 1 else indata).copy()
+                        rx_q.put_nowait((mono, time.monotonic()))
+                    except Exception:
+                        pass
 
                 self._stream = sd.InputStream(
                     samplerate=self.sample_rate,

@@ -26,15 +26,10 @@ import win32con
 import win32gui
 
 from backend.config import get_settings
-from backend.tts import DEFAULT_EDGE_VOICE, NeuralSpeaker
+from backend.tts import DEFAULT_EDGE_VOICE, NeuralSpeaker, play_soft_wake_chime
 from backend.voice import VoiceActivityDetector
 from backend.wake_word import WakeWordListener
 from dynamic_island_win32 import NativeDynamicIsland
-
-try:
-    import winsound
-except Exception:
-    winsound = None
 
 
 API_BASE = os.getenv("PETER_POOL_API_URL", "http://127.0.0.1:8000").rstrip("/")
@@ -70,18 +65,8 @@ def _pcm_frames_to_wav_bytes(frames: list[np.ndarray], sample_rate: int = SAMPLE
 
 
 def _play_wake_chime() -> None:
-    """Soft non-blocking two-tone chime confirming hands-free wake detection."""
-    if winsound is None:
-        return
-
-    def _beep() -> None:
-        try:
-            winsound.Beep(660, 65)
-            winsound.Beep(880, 85)
-        except Exception:
-            pass
-
-    threading.Thread(target=_beep, name="peter-pool-chime", daemon=True).start()
+    """Soft non-blocking low-volume sine chime confirming hands-free wake detection."""
+    threading.Thread(target=play_soft_wake_chime, name="peter-pool-chime", daemon=True).start()
 
 
 class WindowsTrayIcon:
@@ -282,6 +267,8 @@ class HudBridge:
         self._morph_timer: object | None = None
         self._tts_voice: str = tts_voice or DEFAULT_EDGE_VOICE
         self._wake_enabled: bool = bool(wake_enabled)
+        self._wake_launching: bool = False
+        self._wake_status_timer: threading.Timer | None = None
         self._auto_speak_next: bool = False
         self._voice_output_pref: bool = False
 
@@ -368,12 +355,26 @@ class HudBridge:
             else:
                 waker.stop()
         island = self._island()
+        if self._wake_status_timer is not None:
+            self._wake_status_timer.cancel()
+            self._wake_status_timer = None
         if island is not None:
             if not self._recording and not island.running_task:
+                toast = "Wake word ON ('Hey Peter' / 'Hi Peter')" if self._wake_enabled else "Wake word OFF"
                 island.set_state(
                     wake_enabled=self._wake_enabled,
-                    status_text="Wake word ON ('Hey Peter' / 'Hi Peter')" if self._wake_enabled else "Wake word OFF",
+                    status_text=toast,
                 )
+
+                def _clear_wake_toast(expected: str = toast) -> None:
+                    isl = self._island()
+                    if isl is not None and not self._recording and not isl.running_task and isl.status_text == expected:
+                        isl.set_state(status_text="")
+
+                t = threading.Timer(3.0, _clear_wake_toast)
+                t.daemon = True
+                self._wake_status_timer = t
+                t.start()
             else:
                 island.set_state(wake_enabled=self._wake_enabled)
         self._eval_js(
@@ -387,25 +388,31 @@ class HudBridge:
         )
 
     def _on_wake_triggered(self, phrase: str) -> None:
-        if self._recording:
-            return
+        with self._voice_lock:
+            if self._recording or self._wake_launching:
+                return
+            self._wake_launching = True
+
         speaker = self._speaker()
         if speaker is not None and speaker.is_speaking:
             speaker.stop()
         island = self._island()
         if island is not None and island.running_task:
+            self._wake_launching = False
             return
 
+        waker = self._waker()
+        if waker is not None:
+            waker.pause_for_capture()
+
         def _launch_capture() -> None:
-            if winsound is not None:
-                try:
-                    winsound.Beep(660, 60)
-                    winsound.Beep(880, 75)
-                except Exception:
-                    pass
-                time.sleep(0.06)
-            if not self._recording:
-                self.toggle_native_voice(auto_speak_reply=True, from_wake=True)
+            try:
+                play_soft_wake_chime()
+                time.sleep(0.03)
+                if not self._recording:
+                    self.toggle_native_voice(auto_speak_reply=True, from_wake=True)
+            finally:
+                self._wake_launching = False
 
         threading.Thread(target=_launch_capture, name="wake-start-capture", daemon=True).start()
 
@@ -414,8 +421,9 @@ class HudBridge:
         if speaker is not None:
             speaker.stop()
         self._eval_js("window.__peterPoolSpeakState?.(false, null)")
-        if self._recording:
-            return
+        with self._voice_lock:
+            if self._recording or self._wake_launching:
+                return
         self.toggle_native_voice(seed_frames=seed_frames, auto_speak_reply=True, from_wake=True)
 
     def _screen_size(self) -> tuple[int, int]:

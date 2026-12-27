@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict, deque
+import ctypes
+from ctypes import wintypes
 import io
 import re
 import socket
+import sys
 import threading
 import time
 from typing import Any, Callable
@@ -27,6 +30,36 @@ VOICE_PRESETS: list[dict[str, str]] = [
 _PCM_CACHE_MAX = 16
 _PCM_CACHE: OrderedDict[tuple[str, int, int, str], np.ndarray] = OrderedDict()
 _CACHE_LOCK = threading.Lock()
+
+# Windows native winmm waveOut avoids PortAudio (libportaudio64bit.dll) cross-stream 0xc0000005 crashes
+_IS_WIN32 = sys.platform == "win32"
+_WAVE_MAPPER = 0xFFFFFFFF
+_WHDR_DONE = 0x00000001
+
+
+class _WAVEFORMATEX(ctypes.Structure):
+    _fields_ = [
+        ("wFormatTag", wintypes.WORD),
+        ("nChannels", wintypes.WORD),
+        ("nSamplesPerSec", wintypes.DWORD),
+        ("nAvgBytesPerSec", wintypes.DWORD),
+        ("nBlockAlign", wintypes.WORD),
+        ("wBitsPerSample", wintypes.WORD),
+        ("cbSize", wintypes.WORD),
+    ]
+
+
+class _WAVEHDR(ctypes.Structure):
+    _fields_ = [
+        ("lpData", ctypes.c_char_p),
+        ("dwBufferLength", wintypes.DWORD),
+        ("dwBytesRecorded", wintypes.DWORD),
+        ("dwUser", ctypes.c_size_t),
+        ("dwFlags", wintypes.DWORD),
+        ("dwLoops", wintypes.DWORD),
+        ("lpNext", ctypes.c_void_p),
+        ("reserved", ctypes.c_size_t),
+    ]
 
 
 def clean_text_for_speech(text: str) -> str:
@@ -118,22 +151,75 @@ def decode_mp3_to_pcm16(
 
 
 def _get_output_device_format() -> tuple[int, int]:
-    """Query default Windows output device native rate/channels so Bluetooth/MME never buzzes."""
-    try:
-        import sounddevice as sd
+    """Return stable native stereo 44.1 kHz format for winmm WAVE_MAPPER without calling PortAudio."""
+    return 44100, 2
 
-        info = sd.query_devices(kind="output")
-        rate = int(round(float(info.get("default_samplerate") or 44100)))
-        if rate < 16000 or rate > 96000:
-            rate = 44100
-        ch = 2 if int(info.get("max_output_channels") or 2) >= 2 else 1
-        return rate, ch
+
+def build_soft_wake_chime_pcm(sample_rate: int = 44100, channels: int = 2) -> np.ndarray:
+    """Build one gentle, low-volume cosine-enveloped sine chime (~95ms, zero click)."""
+    dur = 0.095
+    n = max(64, int(round(sample_rate * dur)))
+    t = np.arange(n, dtype=np.float32) / float(sample_rate)
+
+    # Soft D5 fundamental + faint octave warmth at ~2.5% peak gain (-32 dBFS)
+    tone = 0.85 * np.sin(2.0 * np.pi * 587.33 * t) + 0.15 * np.sin(2.0 * np.pi * 1174.66 * t)
+
+    attack_n = max(16, int(round(sample_rate * 0.022)))
+    env = np.ones(n, dtype=np.float32)
+    env[:attack_n] = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, attack_n, dtype=np.float32)))
+    decay_n = max(16, n - attack_n)
+    env[attack_n:] = 0.5 * (1.0 + np.cos(np.pi * np.linspace(0.0, 1.0, decay_n, dtype=np.float32)))
+
+    mono = np.clip(tone * env * (32767.0 * 0.028), -32767.0, 32767.0).astype(np.int16)
+    if channels >= 2:
+        return np.repeat(mono[:, None], 2, axis=1)
+    return mono[:, None]
+
+
+def _winmm_play_single_buffer(pcm: np.ndarray, sample_rate: int, channels: int) -> None:
+    winmm = ctypes.windll.winmm
+    raw = np.ascontiguousarray(pcm, dtype=np.int16).tobytes()
+    if not raw:
+        return
+    wfx = _WAVEFORMATEX(1, channels, sample_rate, sample_rate * channels * 2, channels * 2, 16, 0)
+    hwo = ctypes.c_void_p()
+    if winmm.waveOutOpen(ctypes.byref(hwo), _WAVE_MAPPER, ctypes.byref(wfx), 0, 0, 0) != 0:
+        return
+    try:
+        buf = ctypes.create_string_buffer(raw, len(raw))
+        hdr = _WAVEHDR()
+        hdr.lpData = ctypes.cast(buf, ctypes.c_char_p)
+        hdr.dwBufferLength = len(raw)
+        if winmm.waveOutPrepareHeader(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr)) == 0:
+            try:
+                if winmm.waveOutWrite(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr)) == 0:
+                    deadline = time.monotonic() + 2.0
+                    while not (hdr.dwFlags & _WHDR_DONE) and time.monotonic() < deadline:
+                        time.sleep(0.008)
+            finally:
+                winmm.waveOutUnprepareHeader(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
+    finally:
+        winmm.waveOutClose(hwo)
+
+
+def play_soft_wake_chime() -> None:
+    """Play a single quiet, ear-friendly wake confirmation chime via Windows native winmm."""
+    try:
+        rate, ch = _get_output_device_format()
+        pcm = build_soft_wake_chime_pcm(sample_rate=rate, channels=ch)
+        if _IS_WIN32:
+            _winmm_play_single_buffer(pcm, rate, ch)
+        else:
+            import sounddevice as sd
+
+            with sd.OutputStream(samplerate=rate, channels=ch, dtype="int16", latency="high") as out:
+                out.write(pcm)
     except Exception:
-        return 44100, 2
+        pass
 
 
 class NeuralSpeaker:
-    """Interruptible streaming Neural TTS player (Edge TTS + PyAV + callback sounddevice)."""
+    """Interruptible streaming Neural TTS player (Edge TTS + PyAV + native winmm waveOut)."""
 
     def __init__(
         self,
@@ -145,6 +231,7 @@ class NeuralSpeaker:
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._gen: int = 0
+        self._active_hwo: Any = None
         self.is_speaking: bool = False
         self.current_msg_id: str | None = None
         self.started_at: float = 0.0
@@ -159,12 +246,113 @@ class NeuralSpeaker:
                 pass
 
     def stop(self) -> None:
-        """Stop current speech immediately (<40ms for barge-in)."""
+        """Stop current speech immediately (<15ms for barge-in) via winmm waveOutReset."""
+        hwo = None
         with self._lock:
             self._gen += 1
             self._stop_event.set()
+            hwo = self._active_hwo
+        if hwo is not None and _IS_WIN32:
+            try:
+                ctypes.windll.winmm.waveOutReset(hwo)
+            except Exception:
+                pass
         if self.is_speaking:
             self._emit_state(False, None)
+
+    def _play_pcm_queue_winmm(
+        self,
+        queue: deque[np.ndarray],
+        queue_lock: threading.Lock,
+        download_done: threading.Event,
+        sample_rate: int,
+        channels: int,
+        gen: int,
+    ) -> None:
+        winmm = ctypes.windll.winmm
+        wfx = _WAVEFORMATEX(1, channels, sample_rate, sample_rate * channels * 2, channels * 2, 16, 0)
+        hwo = ctypes.c_void_p()
+        if winmm.waveOutOpen(ctypes.byref(hwo), _WAVE_MAPPER, ctypes.byref(wfx), 0, 0, 0) != 0:
+            return
+
+        with self._lock:
+            if self._stop_event.is_set() or gen != self._gen:
+                winmm.waveOutClose(hwo)
+                return
+            self._active_hwo = hwo
+
+        inflight: list[tuple[ctypes.Array[ctypes.c_char], _WAVEHDR]] = []
+        pending_parts: list[np.ndarray] = []
+        pending_samples = 0
+        # Target ~60ms blocks per WAVEHDR (~4 blocks queued ahead = ~240ms smooth buffer)
+        block_samples = max(1024, int(sample_rate * 0.06))
+        max_inflight = 4
+
+        def _submit_pcm(pcm_chunk: np.ndarray) -> None:
+            raw = np.ascontiguousarray(pcm_chunk, dtype=np.int16).tobytes()
+            if not raw:
+                return
+            buf = ctypes.create_string_buffer(raw, len(raw))
+            hdr = _WAVEHDR()
+            hdr.lpData = ctypes.cast(buf, ctypes.c_char_p)
+            hdr.dwBufferLength = len(raw)
+            if winmm.waveOutPrepareHeader(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr)) != 0:
+                return
+            if winmm.waveOutWrite(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr)) != 0:
+                winmm.waveOutUnprepareHeader(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
+                return
+            inflight.append((buf, hdr))
+
+        def _reap_finished() -> None:
+            while inflight and (inflight[0][1].dwFlags & _WHDR_DONE):
+                _buf, hdr = inflight.pop(0)
+                winmm.waveOutUnprepareHeader(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
+
+        try:
+            while True:
+                if self._stop_event.is_set() or gen != self._gen:
+                    break
+
+                _reap_finished()
+
+                while len(inflight) < max_inflight:
+                    with queue_lock:
+                        nxt = queue.popleft() if queue else None
+                    if nxt is not None and nxt.size > 0:
+                        pending_parts.append(nxt)
+                        pending_samples += int(nxt.shape[0])
+                        if pending_samples >= block_samples:
+                            merged = np.concatenate(pending_parts, axis=0)
+                            pending_parts.clear()
+                            pending_samples = 0
+                            _submit_pcm(merged)
+                        continue
+                    if download_done.is_set() and pending_parts:
+                        merged = np.concatenate(pending_parts, axis=0)
+                        pending_parts.clear()
+                        pending_samples = 0
+                        _submit_pcm(merged)
+                    break
+
+                with queue_lock:
+                    q_empty = not queue
+                if download_done.is_set() and q_empty and not pending_parts and not inflight:
+                    break
+
+                time.sleep(0.012)
+
+            winmm.waveOutReset(hwo)
+            for _buf, hdr in inflight:
+                deadline = time.monotonic() + 0.25
+                while not (hdr.dwFlags & _WHDR_DONE) and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                winmm.waveOutUnprepareHeader(hwo, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            inflight.clear()
+        finally:
+            with self._lock:
+                if self._active_hwo is hwo:
+                    self._active_hwo = None
+            winmm.waveOutClose(hwo)
 
     def _play_pcm_queue(
         self,
@@ -175,6 +363,10 @@ class NeuralSpeaker:
         channels: int,
         gen: int,
     ) -> None:
+        if _IS_WIN32:
+            self._play_pcm_queue_winmm(queue, queue_lock, download_done, sample_rate, channels, gen)
+            return
+
         import sounddevice as sd
 
         done_event = threading.Event()
@@ -207,7 +399,6 @@ class NeuralSpeaker:
                     partial_buf.append(nxt)
                     continue
 
-                # No queued audio right now
                 outdata[written:].fill(0)
                 if download_done.is_set():
                     done_event.set()
@@ -321,7 +512,6 @@ class NeuralSpeaker:
         player_thread: threading.Thread | None = None
         all_chunks: list[np.ndarray] = []
         buffered_samples = 0
-        # Pre-buffer ~90ms so Bluetooth output opens smoothly without initial stutter
         prebuffer_target = int(sample_rate * 0.09)
 
         def _maybe_start_player() -> None:
@@ -365,7 +555,6 @@ class NeuralSpeaker:
                             for frame in parser.decode(pkt):
                                 for out_f in resampler.resample(frame):
                                     _push_pcm(out_f.to_ndarray())
-                # Flush MP3 parser and audio resampler tail
                 for pkt in parser.parse(b""):
                     for frame in parser.decode(pkt):
                         for out_f in resampler.resample(frame):

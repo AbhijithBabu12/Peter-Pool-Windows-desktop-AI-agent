@@ -575,6 +575,8 @@ class NativeDynamicIsland:
             outline_col = (239, 68, 68, 220)
         elif is_punch and self.status_text and not self.running_task:
             outline_col = (52, 211, 153, 190)
+        elif is_punch and self.wake_enabled and not self.running_task:
+            outline_col = (74, 222, 128, 150)
 
         d.rounded_rectangle(
             (pill_x0, 0, pill_x0 + pill_w - 1, pill_h - 1),
@@ -1043,6 +1045,12 @@ class NativeDynamicIsland:
                     pass
                 if not moved and hit is not None:
                     self._trigger(hit)
+            return 0
+
+        if msg == win32con.WM_RBUTTONUP:
+            # Right-clicking Punch-Hole or Island toggles Hey Peter wake word directly
+            if self.on_wake_toggle is not None:
+                threading.Thread(target=self.on_wake_toggle, daemon=True).start()
             return 0
 
         if msg == win32con.WM_CAPTURECHANGED:
