@@ -99,6 +99,16 @@ export interface ImageAnalyzeResponse {
   prompt?: string;
 }
 
+export interface FileAnalyzeResponse {
+  conversation_id: number;
+  filename: string;
+  size_bytes: number;
+  truncated?: boolean;
+  intent?: string;
+  reply: string;
+  model_used: string;
+}
+
 export interface ReminderItem {
   id: number;
   title: string;
@@ -371,5 +381,34 @@ export const api = {
       throw new Error(detail);
     }
     return (await resp.json()) as ImageAnalyzeResponse;
+  },
+  analyzeFile: async (
+    file: File,
+    prompt = '',
+    conversationId: number | null = null,
+    signal?: AbortSignal,
+  ): Promise<FileAnalyzeResponse> => {
+    const form = new FormData();
+    form.append('file', file);
+    form.append('prompt', prompt);
+    if (conversationId !== null) {
+      form.append('conversation_id', String(conversationId));
+    }
+    const resp = await fetch('/files/analyze', {
+      method: 'POST',
+      body: form,
+      signal,
+    });
+    if (!resp.ok) {
+      let detail = `HTTP ${resp.status}`;
+      try {
+        const data = await resp.json();
+        detail = data.detail || detail;
+      } catch {
+        // ignore parse failure
+      }
+      throw new Error(detail);
+    }
+    return (await resp.json()) as FileAnalyzeResponse;
   },
 };

@@ -67,6 +67,7 @@ class Settings(BaseSettings):
     wake_whisper_model: str = Field(default="base.en", alias="WAKE_WHISPER_MODEL")
     stt_model: str = Field(default="whisper-large-v3", alias="STT_MODEL")
     gemini_audio_fallback: bool = Field(default=True, alias="GEMINI_AUDIO_FALLBACK")
+    ocr_model: str = Field(default="gemini-3-flash-preview", alias="OCR_MODEL")
     tts_voice: str = Field(default="en-US-AndrewNeural", alias="TTS_VOICE")
 
     def resolved_groq_keys(self) -> list[str]:

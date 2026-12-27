@@ -26,14 +26,70 @@ _SKIP_TITLES = frozenset({
 
 
 def _sanitize_plain_text(text: str) -> str:
-    """Strip Markdown (**bold**, backticks, headers, '*' bullets) for crisp plain-text HUD output."""
-    cleaned = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+    """Strip Markdown (**bold**, fenced code blocks, headers, '*' bullets) for crisp plain-text HUD output."""
+    cleaned = re.sub(r"^\s*```[a-zA-Z0-9_-]*\s*\n?", "", text.strip())
+    cleaned = re.sub(r"\n?```\s*$", "", cleaned)
+    cleaned = re.sub(r"```[a-zA-Z0-9_-]*\n?", "", cleaned)
+    cleaned = re.sub(r"\*\*(.+?)\*\*", r"\1", cleaned)
     cleaned = re.sub(r"__(.+?)__", r"\1", cleaned)
     cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
     cleaned = re.sub(r"^\s*#{1,6}\s+", "", cleaned, flags=re.MULTILINE)
     cleaned = re.sub(r"^\s*\*\s+", "• ", cleaned, flags=re.MULTILINE)
     cleaned = re.sub(r"\*{2,}", "", cleaned)
     return cleaned.strip()
+
+
+_DEFAULT_VISION_MODELS = (
+    "gemini-3-flash-preview",
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-pro-preview",
+)
+
+
+def _gemini_vision_candidates(cfg: Any, prefer_smart: bool = False) -> list[str]:
+    """Return ordered live Gemini vision/OCR models with gemini-3-flash-preview as default."""
+    ordered: list[str] = []
+    ocr_pref = str(getattr(cfg, "ocr_model", "") or "").strip()
+    if ocr_pref and "gemini" in ocr_pref.lower():
+        ordered.append(ocr_pref)
+    for m in _DEFAULT_VISION_MODELS:
+        if m not in ordered:
+            ordered.append(m)
+    smart = str(getattr(cfg, "smart_llm_model", "") or "").strip()
+    if prefer_smart and smart and "gemini" in smart.lower() and smart not in ordered:
+        ordered.insert(1 if ordered else 0, smart)
+    return ordered
+
+
+def _call_vision_chat(
+    client: OpenAI,
+    *,
+    provider: str,
+    model_name: str,
+    messages: list[dict[str, Any]],
+    max_tokens: int,
+    temperature: float,
+) -> str:
+    """Invoke a multimodal chat completion, keeping Gemini 3 reasoning fast and concise."""
+    kwargs: dict[str, Any] = {
+        "model": model_name,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+    }
+    low = model_name.lower()
+    if provider == "gemini" and low.startswith(("gemini-3",)) and "lite" not in low:
+        kwargs["reasoning_effort"] = "low"
+    try:
+        resp = client.chat.completions.create(**kwargs)
+    except Exception as exc:
+        if "reasoning_effort" in kwargs and "reasoning_effort" in str(exc).lower():
+            kwargs.pop("reasoning_effort", None)
+            resp = client.chat.completions.create(**kwargs)
+        else:
+            raise
+    return (resp.choices[0].message.content or "").strip()
 
 
 def _get_peter_pool_overlay_rects() -> list[tuple[int, int, int, int]]:
@@ -261,12 +317,7 @@ def _analyze_screen_with_vision(
     if not gemini_keys:
         return None, None
 
-    candidates: list[str] = []
-    if cfg.smart_llm_model and "gemini" in cfg.smart_llm_model.lower():
-        candidates.append(cfg.smart_llm_model.strip())
-    for fallback_model in ("gemini-2.5-flash", "gemini-3.1-flash-lite", "gemini-3.5-flash"):
-        if fallback_model not in candidates:
-            candidates.append(fallback_model)
+    candidates = _gemini_vision_candidates(cfg, prefer_smart=True)
 
     uia_lines = "\n".join(
         f"- [{item.get('region', 'main')} | {item['kind']}] {item['text']}"
@@ -290,8 +341,10 @@ def _analyze_screen_with_vision(
         )
         for model_name in candidates:
             try:
-                resp = client.chat.completions.create(
-                    model=model_name,
+                raw = _call_vision_chat(
+                    client,
+                    provider="gemini",
+                    model_name=model_name,
                     messages=[
                         {
                             "role": "system",
@@ -312,10 +365,9 @@ def _analyze_screen_with_vision(
                             ],
                         },
                     ],
-                    max_tokens=360,
+                    max_tokens=420,
                     temperature=0.1,
                 )
-                raw = (resp.choices[0].message.content or "").strip()
                 if raw:
                     return _sanitize_plain_text(raw), model_name
             except Exception:
@@ -336,9 +388,7 @@ def _locate_element_via_vision(
     if not gemini_keys or orig_w <= 0 or orig_h <= 0:
         return None
 
-    candidates = ["gemini-2.5-flash", "gemini-3.1-flash-lite", "gemini-3.5-flash"]
-    if cfg.smart_llm_model and "gemini" in cfg.smart_llm_model.lower():
-        candidates.insert(0, cfg.smart_llm_model.strip())
+    candidates = _gemini_vision_candidates(cfg, prefer_smart=True)
 
     overlay_rects = _get_peter_pool_overlay_rects()
     prompt = (
@@ -358,8 +408,10 @@ def _locate_element_via_vision(
         )
         for model_name in candidates:
             try:
-                resp = client.chat.completions.create(
-                    model=model_name,
+                raw = _call_vision_chat(
+                    client,
+                    provider="gemini",
+                    model_name=model_name,
                     messages=[
                         {
                             "role": "user",
@@ -372,10 +424,9 @@ def _locate_element_via_vision(
                             ],
                         }
                     ],
-                    max_tokens=90,
+                    max_tokens=120,
                     temperature=0.0,
                 )
-                raw = (resp.choices[0].message.content or "").strip()
                 fenced = re.search(r"\{.*\}", raw, flags=re.DOTALL)
                 data = json.loads(fenced.group(0) if fenced else raw)
                 if not data.get("found"):
@@ -525,19 +576,20 @@ def click_screen_element(label: str, window_title: str = "") -> dict[str, Any]:
 
 _OCR_SYSTEM_PROMPT = (
     "You are Peter Pool's OCR and image assistant. Output clean plain text ONLY — NEVER use Markdown "
-    "like **, *, #, or backticks. Extract all legible text from the image verbatim first (preserving line "
-    "breaks and reading order), then add a brief 1-sentence plain-text summary if useful."
+    "like **, *, #, or backticks. Extract every character and line of legible text verbatim (preserving "
+    "quotes, punctuation, numbers, casing, line breaks, and column alignment), then add at most one "
+    "brief plain-text summary sentence only if the image also has non-text visual context."
 )
 
 _VISION_SYSTEM_PROMPT = (
     "You are Peter Pool's visual image assistant. Output clean plain text ONLY — NEVER use Markdown "
     "like **, *, #, or backticks. Answer the user's question accurately from the image and extract any "
-    "relevant text, code, or UI labels shown."
+    "relevant text, code, numbers, or UI labels verbatim."
 )
 
 
-def _encode_uploaded_image(image_bytes: bytes) -> tuple[str, int, int]:
-    """Decode arbitrary image bytes with Pillow, resize crisply up to 1600px, and return JPEG b64."""
+def _encode_uploaded_image(image_bytes: bytes) -> tuple[str, str, int, int]:
+    """Decode arbitrary image bytes, keep crisp PNG (or high-quality JPEG if huge), and return (b64, mime, w, h)."""
     if not image_bytes:
         raise ValueError("Uploaded image payload is empty.")
     try:
@@ -551,10 +603,20 @@ def _encode_uploaded_image(image_bytes: bytes) -> tuple[str, int, int]:
     except Exception as exc:
         raise ValueError(f"Unsupported or corrupted image file: {exc}") from exc
 
-    img.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=88)
-    return base64.b64encode(buf.getvalue()).decode("ascii"), orig_w, orig_h
+    if max(orig_w, orig_h) < 360:
+        img = img.resize((orig_w * 2, orig_h * 2), Image.Resampling.LANCZOS)
+    elif max(orig_w, orig_h) > 2400:
+        img.thumbnail((2400, 2400), Image.Resampling.LANCZOS)
+
+    png_buf = io.BytesIO()
+    img.save(png_buf, format="PNG", optimize=True)
+    png_data = png_buf.getvalue()
+    if len(png_data) <= 3_500_000:
+        return base64.b64encode(png_data).decode("ascii"), "image/png", orig_w, orig_h
+
+    jpg_buf = io.BytesIO()
+    img.save(jpg_buf, format="JPEG", quality=94)
+    return base64.b64encode(jpg_buf.getvalue()).decode("ascii"), "image/jpeg", orig_w, orig_h
 
 
 def analyze_image_bytes(
@@ -563,7 +625,7 @@ def analyze_image_bytes(
     mode: str = "auto",
 ) -> dict[str, Any]:
     """Extract text (OCR) and answer questions on dropped/pasted/uploaded images via Gemini or Groq Vision."""
-    b64, orig_w, orig_h = _encode_uploaded_image(image_bytes)
+    b64, mime_type, orig_w, orig_h = _encode_uploaded_image(image_bytes)
     clean_prompt = prompt.strip()
     is_ocr = mode.strip().lower() == "ocr" or not clean_prompt or bool(
         re.search(r"\b(?:ocr|extract\s+text|read\s+(?:this|text)|transcribe)\b", clean_prompt, re.IGNORECASE)
@@ -572,7 +634,7 @@ def analyze_image_bytes(
     user_msg = (
         clean_prompt
         if clean_prompt
-        else "Extract all visible text accurately (OCR) and briefly summarize what this image shows."
+        else "Extract all visible text verbatim (OCR) and briefly note what the image shows."
     )
 
     cfg = get_settings()
@@ -580,17 +642,15 @@ def analyze_image_bytes(
 
     gemini_keys = cfg.resolved_gemini_keys()
     if gemini_keys:
-        gem_models = ["gemini-2.5-flash", "gemini-3.1-flash-lite", "gemini-3.5-flash"]
-        if cfg.smart_llm_model and "gemini" in cfg.smart_llm_model.lower():
-            gem_models.insert(0, cfg.smart_llm_model.strip())
+        gem_models = _gemini_vision_candidates(cfg, prefer_smart=False)
         for gk in gemini_keys:
             provider_attempts.append(("gemini", PROVIDER_PRESETS["gemini"]["url"], gk, gem_models))
 
     groq_keys = cfg.resolved_groq_keys()
     if groq_keys:
         groq_models = [
+            "qwen/qwen3.8-27b",
             "meta-llama/llama-4-scout-17b-16e-instruct",
-            "meta-llama/llama-4-maverick-17b-128e-instruct",
         ]
         for k in groq_keys:
             provider_attempts.append(("groq", PROVIDER_PRESETS["groq"]["url"], k, groq_models))
@@ -602,22 +662,23 @@ def analyze_image_bytes(
         client = OpenAI(base_url=base_url, api_key=api_key, timeout=25.0, max_retries=0)
         for model_name in dict.fromkeys(models):
             try:
-                resp = client.chat.completions.create(
-                    model=model_name,
+                raw = _call_vision_chat(
+                    client,
+                    provider=prov,
+                    model_name=model_name,
                     messages=[
                         {"role": "system", "content": sys_msg},
                         {
                             "role": "user",
                             "content": [
                                 {"type": "text", "text": user_msg},
-                                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                                {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
                             ],
                         },
                     ],
-                    max_tokens=900,
-                    temperature=0.1,
+                    max_tokens=4096,
+                    temperature=0.0,
                 )
-                raw = (resp.choices[0].message.content or "").strip()
                 if raw:
                     return {
                         "reply": _sanitize_plain_text(raw),

@@ -6,6 +6,8 @@ export interface UiMessage {
   content: string;
   imageUrl?: string;
   imageName?: string;
+  fileName?: string;
+  fileSize?: number;
   intent?: string;
   modelUsed?: string;
   steps?: StepResult[];
@@ -13,10 +15,20 @@ export interface UiMessage {
   error?: boolean;
 }
 
-export interface PendingImageAttachment {
+export interface PendingAttachment {
   file: File;
-  previewUrl: string;
+  kind: 'image' | 'file';
+  previewUrl?: string;
   name: string;
+  sizeBytes: number;
+}
+
+export type PendingImageAttachment = PendingAttachment;
+
+export function formatBytesShort(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 export type RightTab = 'alerts' | 'reminders' | 'memories' | 'tasks';

@@ -44,7 +44,7 @@ export function App() {
   const morphTimerRef = useRef<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const copyTimerRef = useRef<number | null>(null);
-  const hudInputRef = useRef<HTMLInputElement>(null);
+  const hudInputRef = useRef<HTMLTextAreaElement>(null);
   const hudRootRef = useRef<HTMLDivElement>(null);
   const feedBottomRef = useRef<HTMLDivElement>(null);
   const sendRef = useRef<(promptOverride?: string, forceSpeak?: boolean) => void>(() => {});
@@ -157,10 +157,19 @@ export function App() {
   }, [voice, ws]);
 
   const handleAttachImage = useCallback((file: File) => {
-    const previewUrl = URL.createObjectURL(file);
+    const isImg =
+      file.type.startsWith('image/') ||
+      /\.(png|jpe?g|webp|bmp|gif|jfif|tiff?)$/i.test(file.name || '');
+    const previewUrl = isImg ? URL.createObjectURL(file) : undefined;
     setPendingImage(prev => {
       if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
-      return { file, previewUrl, name: file.name || 'pasted-image.png' };
+      return {
+        file,
+        kind: isImg ? 'image' : 'file',
+        previewUrl,
+        name: file.name || (isImg ? 'pasted-image.png' : 'uploaded-file.txt'),
+        sizeBytes: file.size || 0,
+      };
     });
   }, []);
 
@@ -177,7 +186,7 @@ export function App() {
       if (!items) return;
       for (let i = 0; i < items.length; i += 1) {
         const item = items[i];
-        if (item.type.startsWith('image/')) {
+        if (item.kind === 'file') {
           const file = item.getAsFile();
           if (file) {
             e.preventDefault();
@@ -205,9 +214,15 @@ export function App() {
           {
             id: `u-${Date.now()}`,
             role: 'user',
-            content: text || `Extract text (OCR): ${attached.name}`,
+            content:
+              text ||
+              (attached.kind === 'image'
+                ? `Extract text (OCR): ${attached.name}`
+                : `Analyze file: ${attached.name}`),
             imageUrl: attached.previewUrl,
-            imageName: attached.name,
+            imageName: attached.kind === 'image' ? attached.name : undefined,
+            fileName: attached.kind === 'file' ? attached.name : undefined,
+            fileSize: attached.kind === 'file' ? attached.sizeBytes : undefined,
           },
         ]);
       } else {
@@ -218,7 +233,7 @@ export function App() {
       voice.setVoiceStageMsg('');
       setRunning(true);
       setLiveStage({
-        agent: attached ? 'vision' : 'triage',
+        agent: attached ? (attached.kind === 'image' ? 'vision' : 'reader') : 'triage',
         message: attached ? `Reading ${attached.name}...` : 'Routing...',
       });
       setLiveReply('');
@@ -229,7 +244,10 @@ export function App() {
       abortRef.current = controller;
       try {
         if (attached) {
-          const res = await api.analyzeImage(attached.file, text, 'auto', activeConvId, controller.signal);
+          const res =
+            attached.kind === 'image'
+              ? await api.analyzeImage(attached.file, text, 'auto', activeConvId, controller.signal)
+              : await api.analyzeFile(attached.file, text, activeConvId, controller.signal);
           setActiveConvId(res.conversation_id);
           setMessages(prev => [
             ...prev,
@@ -237,7 +255,7 @@ export function App() {
               id: `a-${Date.now()}`,
               role: 'assistant',
               content: res.reply,
-              intent: 'vision',
+              intent: attached.kind === 'image' ? 'vision' : 'file',
               modelUsed: res.model_used,
             },
           ]);

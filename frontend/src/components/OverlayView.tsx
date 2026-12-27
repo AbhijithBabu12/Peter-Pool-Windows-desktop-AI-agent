@@ -3,12 +3,13 @@ import {
   Bell,
   Check,
   Copy,
-  ImagePlus,
+  FileText,
   LayoutGrid,
   Mail,
   MessageCircle,
   MessageSquarePlus,
   Minus,
+  Paperclip,
   RefreshCw,
   Search,
   Square,
@@ -16,11 +17,13 @@ import {
   X,
 } from 'lucide-react';
 import type { AppAlert, ReminderNotification } from '../api';
+import { AutoGrowTextarea } from './AutoGrowTextarea';
 import { MicToggle } from './MicToggle';
 import { ProviderAndModelControls } from './ModelPicker';
 import { SpecularSendButton } from './SpecularSendButton';
 import { StepBadge } from './StepBadge';
 import {
+  formatBytesShort,
   getBridge,
   type PendingImageAttachment,
   type ProviderChoice,
@@ -34,7 +37,7 @@ export interface OverlayViewProps {
   transparentMode: boolean;
   morphClass: string;
   hudRootRef: RefObject<HTMLDivElement | null>;
-  hudInputRef: RefObject<HTMLInputElement | null>;
+  hudInputRef: RefObject<HTMLTextAreaElement | null>;
   activeProvider: ProviderChoice;
   providerModels: string[];
   selectedModel: string;
@@ -131,7 +134,7 @@ export function OverlayView({
     e.preventDefault();
     setDragOver(false);
     const file = e.dataTransfer?.files?.[0];
-    if (file && (file.type.startsWith('image/') || /\.(png|jpe?g|webp|bmp|gif|jfif)$/i.test(file.name))) {
+    if (file) {
       onAttachImage(file);
       hudInputRef.current?.focus();
     }
@@ -276,20 +279,30 @@ export function OverlayView({
           {pendingImage && (
             <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-[#161618] px-2.5 py-1.5 text-xs">
               <div className="flex min-w-0 items-center gap-2">
-                <img
-                  src={pendingImage.previewUrl}
-                  alt={pendingImage.name}
-                  className="h-8 w-8 shrink-0 rounded-lg object-cover ring-1 ring-white/15"
-                />
+                {pendingImage.kind === 'image' && pendingImage.previewUrl ? (
+                  <img
+                    src={pendingImage.previewUrl}
+                    alt={pendingImage.name}
+                    className="h-8 w-8 shrink-0 rounded-lg object-cover ring-1 ring-white/15"
+                  />
+                ) : (
+                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/[0.08] text-neutral-200 ring-1 ring-white/15">
+                    <FileText className="h-4 w-4" />
+                  </div>
+                )}
                 <div className="min-w-0">
                   <p className="truncate font-medium text-neutral-100">{pendingImage.name}</p>
-                  <p className="text-[10px] text-emerald-400">Ready for OCR & vision</p>
+                  <p className="text-[10px] text-emerald-400">
+                    {pendingImage.kind === 'image'
+                      ? 'Ready for OCR & vision'
+                      : `${formatBytesShort(pendingImage.sizeBytes)} · File ready to analyze`}
+                  </p>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={onClearImage}
-                title="Remove attached image"
+                title="Remove attachment"
                 className="rounded-lg p-1 text-neutral-400 hover:bg-white/10 hover:text-white"
               >
                 <X className="h-3.5 w-3.5" />
@@ -301,12 +314,12 @@ export function OverlayView({
               e.preventDefault();
               onSend();
             }}
-            className="flex items-center gap-2 rounded-2xl border border-white/[0.09] bg-[#141414] px-3.5 py-1.5"
+            className="flex items-end gap-2 rounded-2xl border border-white/[0.09] bg-[#141414] px-3 py-2"
           >
             <input
               ref={fileInputRef}
               type="file"
-              accept="image/*"
+              accept="image/*,.txt,.md,.py,.js,.ts,.tsx,.jsx,.json,.yaml,.yml,.toml,.ini,.csv,.tsv,.log,.html,.css,.sql,.xml,.sh,.ps1,.bat,.java,.c,.cpp,.h,.cs,.go,.rs,.docx,.odt,.xlsx,.pptx,.pdf"
               className="hidden"
               onChange={e => {
                 const f = e.target.files?.[0];
@@ -317,36 +330,42 @@ export function OverlayView({
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              title="Upload image or screenshot for OCR (or paste Ctrl+V / drop)"
-              className="btn-interactive flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-neutral-400 hover:bg-white/[0.08] hover:text-white"
+              title="Upload file or screenshot (or paste Ctrl+V / drop)"
+              className="btn-interactive mb-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-neutral-400 hover:bg-white/[0.08] hover:text-white"
             >
-              <ImagePlus className="h-4 w-4" />
+              <Paperclip className="h-4 w-4" />
             </button>
-            <input
+            <AutoGrowTextarea
               ref={hudInputRef}
-              type="text"
               value={input}
-              onChange={e => onInputChange(e.target.value)}
+              onChange={onInputChange}
               onPaste={onPasteImage}
+              onSubmit={() => onSend()}
+              minHeight={36}
+              maxHeight={180}
+              className="py-1.5"
               placeholder={
                 dragOver
-                  ? 'Drop screenshot or image for OCR...'
+                  ? 'Drop any file or screenshot here...'
                   : pendingImage
-                    ? 'Ask about this image or press Run for OCR...'
+                    ? pendingImage.kind === 'image'
+                      ? 'Ask about this image or press Run for OCR...'
+                      : 'Ask about this file or press Run to explain...'
                     : listening
                       ? 'Listening... stops automatically when you pause'
                       : voiceProcessing
                         ? voiceStageMsg || 'Processing voice prompt...'
-                        : 'Command, paste screenshot (Ctrl+V), or ask...'
+                        : 'Command, paste code/screenshot (Ctrl+V), or ask...'
               }
-              className="h-9 min-w-0 flex-1 bg-transparent text-sm text-white placeholder-neutral-500 focus:outline-none"
             />
-            <SpecularSendButton
-              compact
-              running={running || voiceProcessing}
-              canSend={Boolean(input.trim() || pendingImage)}
-              onStop={onStopRunning}
-            />
+            <div className="mb-0.5 shrink-0">
+              <SpecularSendButton
+                compact
+                running={running || voiceProcessing}
+                canSend={Boolean(input.trim() || pendingImage)}
+                onStop={onStopRunning}
+              />
+            </div>
           </form>
 
           {voiceError && (

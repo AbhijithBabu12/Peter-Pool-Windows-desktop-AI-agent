@@ -96,7 +96,7 @@ Session history sidebar, live multi-agent step stream, **Workspace** drawer (**A
   - Handles natural phrasing in any word order (`"remind me at 10:10 am about going outside"`, `"remind me in 15 minutes to stretch"`, `"tomorrow morning"`).
   - Delivers alerts simultaneously via **Dynamic Island pop-up**, **Overlay & Full Console banners**, **System Tray balloons**, gentle **system chime**, and **Windows 11 reminder toasts** — so you never miss an alert even when Windows notifications/DND are muted.
 - **Screen Understanding, UI Clicking & Drag-and-Drop Image OCR:**
-  - **Drag-and-Drop / Paste / Upload OCR (`POST /vision/analyze`):** Drop an image file directly onto the **Circular Punch-Hole**, **Dynamic Island**, **Overlay**, or **Full Console** (native `WM_DROPFILES` + web dropzone), paste with **`Ctrl+V`**, or click the attach icon to extract text and answer visual questions with **Gemini Vision** (and Groq/local fallback).
+  - **Drag-and-Drop / Paste / Upload OCR (`POST /vision/analyze`):** Drop an image file directly onto the **Circular Punch-Hole**, **Dynamic Island**, **Overlay**, or **Full Console** (native `WM_DROPFILES` + web dropzone), paste with **`Ctrl+V`**, or click the attach icon. Powered by **`gemini-3-flash-preview`** (`reasoning_effort="low"`) as the default OCR model over lossless high-res PNG encoding, with automatic multi-key failover to `gemini-3.1-flash-lite`, `gemini-3.5-flash-lite`, and Groq `qwen/qwen3.8-27b`.
   - **`read_screen` & `click_screen_element`:** Masks Peter Pool's own overlay windows before capture, preserves visible window surroundings, and finds/clicks UI buttons, tabs, or top-bar links via Windows UIA + Gemini Vision `[0..1000]` coordinate grounding.
 - **Dedicated Screenshots Folder & File Explorer–Aware Creation:**
   - **`Peter_pool_screenshots` Auto-Setup:** Every screenshot captured via `take_screenshot` is saved inside `Peter_pool_screenshots` inside your Windows **Pictures** library (auto-created on startup for any user, including OneDrive-redirected `Pictures`). Ask `"open screenshots folder"` to jump straight to it.
@@ -240,6 +240,7 @@ You can switch brains freely inside the UI (**Note 9 / Groq / Gemini**) or run c
    WAKE_WHISPER_MODEL=base.en
    STT_MODEL=whisper-large-v3
    GEMINI_AUDIO_FALLBACK=true
+   OCR_MODEL=gemini-3-flash-preview
    TTS_VOICE=en-US-AndrewNeural
    ```
 

@@ -30,6 +30,13 @@ WM_MOUSELEAVE = 0x02A3
 WM_DROPFILES = 0x0233
 HTCAPTION = 2
 IMAGE_DROP_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".jfif"})
+FILE_DROP_EXTS = frozenset({
+    ".txt", ".md", ".py", ".js", ".ts", ".tsx", ".jsx", ".json", ".yaml", ".yml",
+    ".toml", ".ini", ".csv", ".tsv", ".log", ".html", ".css", ".sql", ".xml",
+    ".sh", ".ps1", ".bat", ".java", ".c", ".cpp", ".h", ".cs", ".go", ".rs",
+    ".docx", ".odt", ".xlsx", ".pptx", ".pdf",
+})
+DROPPABLE_EXTS = IMAGE_DROP_EXTS | FILE_DROP_EXTS
 
 ROOT_DIR = Path(__file__).resolve().parent
 LOGO_CANDIDATES = (
@@ -1118,9 +1125,9 @@ class NativeDynamicIsland:
 
         if not paths:
             return
-        image_path = next((p for p in paths if Path(p).suffix.lower() in IMAGE_DROP_EXTS), "")
-        if not image_path:
-            self.set_state(running=False, status_text="Drop an image (.png, .jpg, .webp) to run OCR.")
+        drop_path = next((p for p in paths if Path(p).suffix.lower() in DROPPABLE_EXTS), "")
+        if not drop_path:
+            self.set_state(running=False, status_text="Drop an image, code, or text/Office file to read it.")
             return
         if self.on_file_drop is not None:
-            threading.Thread(target=self.on_file_drop, args=(image_path,), daemon=True).start()
+            threading.Thread(target=self.on_file_drop, args=(drop_path,), daemon=True).start()

@@ -26,6 +26,12 @@ _TOOL_INTENT_KEYWORDS_RE = re.compile(
 )
 
 
+_QA_CODE_HINT_RE = re.compile(
+    r"\b(?:explain|review|debug|refactor|fix|analyze|analyse|summarize|what\s+does|how\s+does)\b",
+    re.IGNORECASE,
+)
+
+
 def is_pure_chat_query(text: str) -> bool:
     """Return True when a prompt is conversational/QA/capabilities and needs live token streaming."""
     cleaned = text.strip()
@@ -33,6 +39,14 @@ def is_pure_chat_query(text: str) -> bool:
         return False
     if _CAPABILITY_QUESTION_RE.search(cleaned):
         return True
+    # Lengthy multi-line code or pasted snippet with an explain/review question should always stream QA
+    if (len(cleaned) > 320 or "\n" in cleaned) and _QA_CODE_HINT_RE.search(cleaned):
+        if not re.search(
+            r"\b(?:open\s+notepad|create\s+(?:a\s+)?file|create\s+(?:a\s+)?folder|save\s+(?:it\s+)?to|send\s+(?:a\s+)?whatsapp)\b",
+            cleaned,
+            re.IGNORECASE,
+        ):
+            return True
     if _TOOL_INTENT_KEYWORDS_RE.search(cleaned):
         return False
     return True

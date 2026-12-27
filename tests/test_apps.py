@@ -825,6 +825,7 @@ def test_vision_analyze_ocr_endpoint_and_island_drop_filter(isolated_env, monkey
     body = resp.json()
     assert "**" not in body["reply"]
     assert "Invoice #4021" in body["reply"]
+    assert body["model_used"] == "gemini · gemini-3-flash-preview"
     assert body["width"] == 120 and body["height"] == 80
     assert isinstance(body["conversation_id"], int)
 

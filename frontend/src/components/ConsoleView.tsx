@@ -5,13 +5,14 @@ import {
   Brain,
   Check,
   Copy,
-  ImagePlus,
+  FileText,
   Mail,
   MessageCircle,
   MessageSquarePlus,
   Minus,
   PanelRight,
   PanelTop,
+  Paperclip,
   RefreshCw,
   Settings2,
   Smartphone,
@@ -29,6 +30,7 @@ import type {
   ReminderNotification,
   StepResult,
 } from '../api';
+import { AutoGrowTextarea } from './AutoGrowTextarea';
 import BlurText from './reactbits/BlurText/BlurText';
 import { MicToggle } from './MicToggle';
 import { ProviderAndModelControls } from './ModelPicker';
@@ -38,6 +40,7 @@ import { WorkspaceDrawer, type WorkspaceDrawerProps } from './WorkspaceDrawer';
 import {
   AMICRO_EASE,
   QUICK_COMMANDS,
+  formatBytesShort,
   formatTimeShort,
   getBridge,
   type PendingImageAttachment,
@@ -201,7 +204,7 @@ export function ConsoleView({
     e.preventDefault();
     setDragOver(false);
     const file = e.dataTransfer?.files?.[0];
-    if (file && (file.type.startsWith('image/') || /\.(png|jpe?g|webp|bmp|gif|jfif)$/i.test(file.name))) {
+    if (file) {
       onAttachImage(file);
     }
   };
@@ -681,6 +684,17 @@ export function ConsoleView({
                         />
                       </div>
                     )}
+                    {msg.role === 'user' && msg.fileName && (
+                      <div className="mb-2 inline-flex items-center gap-2 rounded-xl border border-white/15 bg-black/25 px-2.5 py-1.5 text-xs text-neutral-200">
+                        <FileText className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                        <span className="font-medium">{msg.fileName}</span>
+                        {typeof msg.fileSize === 'number' && msg.fileSize > 0 && (
+                          <span className="text-[10px] text-neutral-400">
+                            {formatBytesShort(msg.fileSize)}
+                          </span>
+                        )}
+                      </div>
+                    )}
                     <div className="flex items-start gap-2.5">
                       <p className="flex-1 whitespace-pre-wrap">{msg.content}</p>
                       <div className="mt-0.5 flex shrink-0 items-center gap-1">
@@ -807,20 +821,30 @@ export function ConsoleView({
             {pendingImage && (
               <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-[#121212] px-2.5 py-1.5 text-xs">
                 <div className="flex min-w-0 items-center gap-2.5">
-                  <img
-                    src={pendingImage.previewUrl}
-                    alt={pendingImage.name}
-                    className="h-9 w-9 shrink-0 rounded-lg object-cover ring-1 ring-white/15"
-                  />
+                  {pendingImage.kind === 'image' && pendingImage.previewUrl ? (
+                    <img
+                      src={pendingImage.previewUrl}
+                      alt={pendingImage.name}
+                      className="h-9 w-9 shrink-0 rounded-lg object-cover ring-1 ring-white/15"
+                    />
+                  ) : (
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-white/[0.08] text-neutral-200 ring-1 ring-white/15">
+                      <FileText className="h-4 w-4" />
+                    </div>
+                  )}
                   <div className="min-w-0">
                     <p className="truncate font-medium text-neutral-100">{pendingImage.name}</p>
-                    <p className="text-[10px] text-emerald-400">Image ready for OCR & vision</p>
+                    <p className="text-[10px] text-emerald-400">
+                      {pendingImage.kind === 'image'
+                        ? 'Image ready for OCR & vision'
+                        : `${formatBytesShort(pendingImage.sizeBytes)} · File ready to read & analyze`}
+                    </p>
                   </div>
                 </div>
                 <button
                   type="button"
                   onClick={onClearImage}
-                  title="Remove attached image"
+                  title="Remove attachment"
                   className="rounded-lg p-1 text-neutral-400 hover:bg-white/10 hover:text-white"
                 >
                   <X className="h-3.5 w-3.5" />
@@ -830,7 +854,7 @@ export function ConsoleView({
             <input
               ref={fileInputRef}
               type="file"
-              accept="image/*"
+              accept="image/*,.txt,.md,.py,.js,.ts,.tsx,.jsx,.json,.yaml,.yml,.toml,.ini,.csv,.tsv,.log,.html,.css,.sql,.xml,.sh,.ps1,.bat,.java,.c,.cpp,.h,.cs,.go,.rs,.docx,.odt,.xlsx,.pptx,.pdf"
               className="hidden"
               onChange={e => {
                 const f = e.target.files?.[0];
@@ -855,33 +879,31 @@ export function ConsoleView({
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                title="Upload image/screenshot for OCR (or drag & drop / paste Ctrl+V)"
+                title="Upload file or screenshot (or drag & drop / paste image Ctrl+V)"
                 className="btn-interactive flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/[0.07] bg-[#1e1e1e] text-neutral-300 hover:text-white"
               >
-                <ImagePlus className="h-4 w-4" />
+                <Paperclip className="h-4 w-4" />
               </button>
 
-              <textarea
-                rows={1}
+              <AutoGrowTextarea
                 value={input}
-                onChange={e => onInputChange(e.target.value)}
+                onChange={onInputChange}
                 onPaste={onPasteImage}
-                onKeyDown={e => {
-                  if (e.key === 'Enter' && !e.shiftKey) {
-                    e.preventDefault();
-                    onSend();
-                  }
-                }}
+                onSubmit={() => onSend()}
+                minHeight={40}
+                maxHeight={240}
+                className="px-2 py-2"
                 placeholder={
                   dragOver
-                    ? 'Drop screenshot or image anywhere here for OCR...'
+                    ? 'Drop any file or screenshot anywhere here...'
                     : pendingImage
-                      ? 'Ask about this image or press Run for OCR...'
+                      ? pendingImage.kind === 'image'
+                        ? 'Ask about this image or press Run for OCR...'
+                        : 'Ask about this file or press Run to explain...'
                       : listening
                         ? 'Listening... speak your command'
-                        : 'Message Peter Pool, paste image (Ctrl+V), or drag screenshot...'
+                        : 'Message Peter Pool, paste code/image (Ctrl+V), or drop any file...'
                 }
-                className="max-h-36 min-h-[40px] flex-1 resize-none bg-transparent px-2 py-2 text-sm text-white placeholder-neutral-500 focus:outline-none"
               />
 
               <SpecularSendButton

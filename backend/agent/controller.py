@@ -407,10 +407,11 @@ class AgentController:
         model_used = "local · fast-path"
         raw_chunks: list[str] = []
         tail_hold = ""
+        reply_budget = 1800 if (len(user_message) > 300 or "\n" in user_message) else 750
         for delta, used_label in self.router.stream_with_meta(
             tier="smart",
             messages=chat_messages,
-            max_tokens=650,
+            max_tokens=reply_budget,
             temperature=0.45,
         ):
             model_used = used_label
@@ -459,6 +460,61 @@ class AgentController:
                 "saved_memory": None,
                 "reply": clean_reply,
             },
+        }
+
+    def analyze_uploaded_file(
+        self,
+        filename: str,
+        file_text: str,
+        prompt: str = "",
+        conversation_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Answer/explain/summarize an uploaded code or document file cleanly in session memory."""
+        settings = get_settings()
+        clean_prompt = prompt.strip() or "Explain and summarize this file clearly."
+        conv_id = self.conversations.ensure_conversation(
+            conversation_id=conversation_id,
+            title_hint=f"File: {filename} - {clean_prompt}",
+        )
+        recent_history = self.conversations.get_recent_messages(
+            conv_id,
+            limit=settings.history_window,
+        )
+        # Keep stored user turn compact so follow-ups don't overflow small context windows
+        stored_snippet = file_text if len(file_text) <= 2400 else f"{file_text[:2400]}\n...[truncated in history]"
+        self.conversations.add_message(
+            conv_id,
+            "user",
+            f"[File: {filename}] {clean_prompt}\n\n{stored_snippet}",
+        )
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are Peter Pool, a helpful desktop AI assistant analyzing an uploaded file. "
+                    "Output clean plain text ONLY — NEVER use Markdown formatting like **, *, #, or backticks; "
+                    "use simple '-' bullets or clear plain line indentation for code references."
+                ),
+            },
+            *recent_history,
+            {
+                "role": "user",
+                "content": f"Uploaded file: {filename}\nTask: {clean_prompt}\n\n--- FILE CONTENT ---\n{file_text}",
+            },
+        ]
+        raw, used_label = self.router.complete_with_meta(
+            tier="smart",
+            messages=messages,
+            max_tokens=2000,
+            temperature=0.2,
+        )
+        clean_reply = _sanitize_plain_text(raw) or "Done."
+        self.conversations.add_message(conv_id, "assistant", clean_reply)
+        return {
+            "conversation_id": conv_id,
+            "intent": "file",
+            "model_used": used_label,
+            "reply": clean_reply,
         }
 
     def run_stream(

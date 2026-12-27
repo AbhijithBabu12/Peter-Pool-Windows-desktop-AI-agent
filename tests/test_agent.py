@@ -671,3 +671,74 @@ def test_create_file_and_folder_asks_where_or_uses_explicit_explorer_location(is
     assert (explorer_dir / "ClientDocs").is_dir()
     assert not (workspace / "ClientDocs").exists()
     assert len(fake_llm.calls) == 0
+
+
+def test_long_code_prompt_no_longer_422_and_file_upload_analyze(isolated_env):
+    import io
+    import zipfile
+    from dynamic_island_win32 import DROPPABLE_EXTS
+
+    _, workspace, db_path = isolated_env
+    settings = Settings(DB_PATH=str(db_path), ALLOWED_DIRECTORIES=str(workspace))
+
+    fake_llm = FakeMobileLLM(
+        responses=[
+            "This helper resolves workspace paths safely and falls back to workspace/ when empty.",
+            "This Python module configures settings from env variables.",
+            "The Office document summarizes Q4 desktop performance metrics.",
+        ]
+    )
+    app = create_app(settings=settings, llm_client=fake_llm, enable_scheduler=False)
+    client = TestClient(app)
+
+    # 1) Long multi-line code snippet (>2,500 chars) with words like 'open'/'file' succeeds (no HTTP 422)
+    long_code = "\n".join(
+        [
+            "def resolved_allowed_dirs(self) -> list[Path]:",
+            "    # read file or open folder helper comment",
+            *[f"    item_{i} = 'line_{i}_payload_padding_for_long_code_test'" for i in range(60)],
+            "    return []",
+            "explain this code for me please",
+        ]
+    )
+    assert len(long_code) > 2500
+    r_long = client.post("/agent/run", json={"message": long_code})
+    assert r_long.status_code == 200
+    assert "resolves workspace paths" in r_long.json()["reply"]
+
+    # 2) POST /files/analyze with .py code file
+    r_py = client.post(
+        "/files/analyze",
+        data={"prompt": "explain what this file configures"},
+        files={"file": ("config.py", b"class Settings:\n    port: int = 8000\n", "text/x-python")},
+    )
+    assert r_py.status_code == 200
+    body_py = r_py.json()
+    assert body_py["filename"] == "config.py"
+    assert body_py["intent"] == "file"
+    assert "Settings" in body_py["reply"] or "configures" in body_py["reply"]
+
+    # 3) POST /files/analyze extracts .docx XML cleanly using stdlib zipfile
+    docx_buf = io.BytesIO()
+    with zipfile.ZipFile(docx_buf, "w") as zf:
+        zf.writestr(
+            "word/document.xml",
+            "<w:document xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'>"
+            "<w:body><w:p><w:r><w:t>Q4 Desktop Metrics Summary</w:t></w:r></w:p></w:body></w:document>",
+        )
+    r_docx = client.post(
+        "/files/analyze",
+        data={"prompt": "summarize"},
+        files={"file": ("report.docx", docx_buf.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+    )
+    assert r_docx.status_code == 200
+    assert "Office document" in r_docx.json()["reply"]
+
+    # 4) Binary .exe rejected cleanly with HTTP 422, and island drops accept code/doc files
+    r_bin = client.post(
+        "/files/analyze",
+        data={"prompt": "read"},
+        files={"file": ("bad.exe", b"MZ\x00\x00\x01\x02\x00binary", "application/octet-stream")},
+    )
+    assert r_bin.status_code == 422
+    assert {".py", ".txt", ".docx", ".png"}.issubset(DROPPABLE_EXTS)

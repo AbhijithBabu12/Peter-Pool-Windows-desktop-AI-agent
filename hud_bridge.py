@@ -382,7 +382,7 @@ class HudBridge:
     def _hud_rect(self, wa_x: int, wa_y: int, wa_w: int, scale: float, content_height: int = 0, has_result: bool = False) -> tuple[int, int, int, int]:
         pw = int(round(560 * scale))
         target_h = content_height if content_height > 0 else (380 if has_result else 218)
-        target_h = max(180, min(540, int(target_h)))
+        target_h = max(180, min(680, int(target_h)))
         ph = int(round(target_h * scale))
         px = wa_x + max(0, (wa_w - pw) // 2)
         py = wa_y + int(round(28 * scale))
@@ -579,7 +579,7 @@ class HudBridge:
             pass
 
     def set_hud_height(self, height: int) -> None:
-        clamped = max(180, min(540, int(height)))
+        clamped = max(180, min(680, int(height)))
         self._hud_content_height = clamped
         if self.mode != "hud" or self.hidden or self._morphing:
             return
@@ -592,7 +592,7 @@ class HudBridge:
 
     def set_mode(self, mode: str, has_result: bool = False, content_height: int = 0) -> None:
         if mode == "hud" and content_height > 0:
-            self._hud_content_height = max(180, min(540, int(content_height)))
+            self._hud_content_height = max(180, min(680, int(content_height)))
 
         if self.mode == "mini" and mode == "hud":
             return
@@ -1022,26 +1022,31 @@ class HudBridge:
         threading.Thread(target=transcribe, daemon=True).start()
 
     def handle_dropped_image(self, file_path: str, prompt: str = "") -> None:
-        """Analyze an image dropped onto the Dynamic Island / Punch Hole via /vision/analyze."""
-        img_path = Path(file_path)
-        if not img_path.is_file():
+        """Analyze an image or code/document file dropped onto the Dynamic Island / Punch Hole."""
+        drop_path = Path(file_path)
+        if not drop_path.is_file():
             return
+        is_image = drop_path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".jfif"}
         island = self._island()
         if island is not None:
-            island.set_state(running=True, status_text=f"Reading {img_path.name}...")
-        self._eval_js(f"window.__peterPoolVoiceProcessing?.(true, {json.dumps(f'OCR: {img_path.name}')})")
+            island.set_state(running=True, status_text=f"Reading {drop_path.name}...")
+        self._eval_js(f"window.__peterPoolVoiceProcessing?.(true, {json.dumps(f'Reading {drop_path.name}')})")
 
         def _worker() -> None:
             try:
-                raw_bytes = img_path.read_bytes()
-                data = {"prompt": prompt, "mode": "auto"}
+                raw_bytes = drop_path.read_bytes()
+                data = {"prompt": prompt}
+                if is_image:
+                    data["mode"] = "auto"
                 if self._island_conv_id is not None:
                     data["conversation_id"] = str(self._island_conv_id)
-                with httpx.Client(timeout=40.0) as client:
+                endpoint = f"{API_BASE}/vision/analyze" if is_image else f"{API_BASE}/files/analyze"
+                field_name = "image" if is_image else "file"
+                with httpx.Client(timeout=45.0) as client:
                     resp = client.post(
-                        f"{API_BASE}/vision/analyze",
+                        endpoint,
                         data=data,
-                        files={"image": (img_path.name, raw_bytes, "application/octet-stream")},
+                        files={field_name: (drop_path.name, raw_bytes, "application/octet-stream")},
                     )
                     resp.raise_for_status()
                     payload = resp.json()

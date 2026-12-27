@@ -46,7 +46,7 @@ class ChatRequest(BaseModel):
 
 
 class AgentRunRequest(BaseModel):
-    message: str = Field(min_length=1, max_length=2000)
+    message: str = Field(min_length=1, max_length=100_000)
     conversation_id: int | None = None
 
 
@@ -318,6 +318,65 @@ def create_app(
             "conversation_id": conv_id,
             "filename": fname,
             **result,
+        }
+
+    @app.post("/files/analyze")
+    async def files_analyze(
+        file: UploadFile = File(...),
+        prompt: str = Form(default=""),
+        conversation_id: int | None = Form(default=None),
+    ):
+        from backend.tools.files import IMAGE_FILE_EXTENSIONS, extract_uploaded_file_text
+        from backend.tools.screen import analyze_image_bytes
+
+        raw = await file.read()
+        fname = (file.filename or "upload.txt").strip() or "upload.txt"
+        clean_prompt = prompt.strip()
+        ctype = (file.content_type or "").lower()
+        if ctype.startswith("image/") or Path(fname).suffix.lower() in IMAGE_FILE_EXTENSIONS:
+            try:
+                result = analyze_image_bytes(raw, prompt=clean_prompt, mode="auto")
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            except RuntimeError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+            user_label = f"[Image: {fname}] {clean_prompt or 'Extract text (OCR) & summarize'}"
+            conv_id = controller.conversations.ensure_conversation(
+                conversation_id=conversation_id,
+                title_hint=clean_prompt or f"OCR: {fname}",
+            )
+            controller.conversations.add_message(conv_id, "user", user_label)
+            controller.conversations.add_message(conv_id, "assistant", result["reply"])
+            return {
+                "conversation_id": conv_id,
+                "filename": fname,
+                "size_bytes": len(raw),
+                "truncated": False,
+                **result,
+            }
+
+        try:
+            extracted = extract_uploaded_file_text(fname, raw)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        try:
+            res = controller.analyze_uploaded_file(
+                filename=fname,
+                file_text=extracted["text"],
+                prompt=clean_prompt,
+                conversation_id=conversation_id,
+            )
+        except APIError as exc:
+            raise HTTPException(status_code=502, detail=f"LLM server error: {exc}") from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"File analysis error: {exc}") from exc
+
+        return {
+            "filename": fname,
+            "size_bytes": extracted["size_bytes"],
+            "truncated": extracted["truncated"],
+            **res,
         }
 
     @app.post("/chat/stream")

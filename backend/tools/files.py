@@ -547,3 +547,99 @@ def search_files(
         "root": str(target),
         "matches": [m[1] for m in matches[:25]],
     }
+
+
+IMAGE_FILE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".jfif", ".tif", ".tiff"})
+
+
+def _extract_office_xml_text(raw_bytes: bytes, ext: str) -> str:
+    """Extract plain text from .docx/.odt/.pptx/.xlsx OpenXML archives using stdlib zipfile."""
+    import io
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+        names = set(zf.namelist())
+        targets: list[str] = []
+        if ext == ".docx" and "word/document.xml" in names:
+            targets = ["word/document.xml"]
+        elif ext == ".odt" and "content.xml" in names:
+            targets = ["content.xml"]
+        elif ext == ".pptx":
+            targets = sorted(n for n in names if n.startswith("ppt/slides/slide") and n.endswith(".xml"))
+        elif ext == ".xlsx":
+            if "xl/sharedStrings.xml" in names:
+                targets.append("xl/sharedStrings.xml")
+            targets.extend(sorted(n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")))
+        if not targets:
+            raise ValueError(f"Unrecognized Office archive structure for '{ext}'.")
+
+        chunks: list[str] = []
+        for entry in targets[:30]:
+            root = ET.fromstring(zf.read(entry))
+            para_lines: list[str] = []
+            for elem in root.iter():
+                tag = elem.tag.split("}")[-1]
+                if elem.text and elem.text.strip():
+                    para_lines.append(elem.text.strip())
+                elif tag in ("p", "tr", "row") and para_lines and para_lines[-1] != "\n":
+                    para_lines.append("\n")
+            joined = " ".join(para_lines).replace(" \n ", "\n").strip()
+            if joined:
+                chunks.append(joined)
+        return "\n\n".join(chunks).strip()
+
+
+def extract_uploaded_file_text(
+    filename: str,
+    raw_bytes: bytes,
+    max_chars: int = 48_000,
+) -> dict[str, Any]:
+    """Decode uploaded code, text, log, CSV, JSON, or Office document bytes into clean text."""
+    if not raw_bytes:
+        raise ValueError("Uploaded file is empty.")
+
+    ext = Path(filename or "").suffix.lower()
+    if ext in (".docx", ".odt", ".pptx", ".xlsx"):
+        text = _extract_office_xml_text(raw_bytes, ext)
+        kind = ext.lstrip(".")
+    elif ext == ".pdf":
+        text = ""
+        try:
+            import io
+            from pypdf import PdfReader  # type: ignore[import-not-found]
+
+            reader = PdfReader(io.BytesIO(raw_bytes))
+            text = "\n\n".join((p.extract_text() or "").strip() for p in reader.pages).strip()
+        except ImportError as exc:
+            raise ValueError(
+                "PDF text extraction requires 'pypdf', or drop a screenshot of the PDF page for Vision OCR."
+            ) from exc
+        kind = "pdf"
+    else:
+        if b"\x00" in raw_bytes[:4096] and not raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+            raise ValueError(f"Unsupported binary file '{filename or 'upload'}'. Upload text, code, Office (.docx/.xlsx/.pptx), or an image.")
+        decoded = ""
+        for enc in ("utf-8-sig", "utf-8", "utf-16", "cp1252", "latin-1"):
+            try:
+                decoded = raw_bytes.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        text = decoded
+        kind = ext.lstrip(".") or "text"
+
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        raise ValueError(f"No readable text content found inside '{filename}'.")
+
+    truncated = len(text) > max_chars
+    if truncated:
+        text = text[:max_chars] + "\n\n[Truncated after 48,000 characters]"
+
+    return {
+        "text": text,
+        "truncated": truncated,
+        "kind": kind,
+        "size_bytes": len(raw_bytes),
+    }
