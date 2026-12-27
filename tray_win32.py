@@ -153,7 +153,7 @@ class WindowsTrayIcon:
             elif lparam == win32con.WM_RBUTTONUP:
                 self._show_menu()
             return 0
-        if msg == WM_COMMAND:
+        if msg == win32con.WM_COMMAND:
             cmd = win32api.LOWORD(wparam)
             if cmd == 1001:
                 self.on_island()

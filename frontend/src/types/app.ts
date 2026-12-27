@@ -4,11 +4,19 @@ export interface UiMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  imageUrl?: string;
+  imageName?: string;
   intent?: string;
   modelUsed?: string;
   steps?: StepResult[];
   savedMemory?: MemoryItem | null;
   error?: boolean;
+}
+
+export interface PendingImageAttachment {
+  file: File;
+  previewUrl: string;
+  name: string;
 }
 
 export type RightTab = 'alerts' | 'reminders' | 'memories' | 'tasks';

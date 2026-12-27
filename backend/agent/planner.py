@@ -44,6 +44,7 @@ Rules:
 - For send_whatsapp_message, NEVER invent a message body; ask the user to clarify if missing.
 - Never pass confirmed=True to delete_whatsapp_message unless the user already confirmed deletion.
 - Use open_folder for folders and play_local_media (not play_youtube) for local movies/videos.
+- Never default create_folder or create_file to the Peter Pool directory; pass explicit location (Desktop, Downloads, Documents, Videos, Pictures, or path), or omit location and ask where in File Explorer to create it if the user didn't specify.
 - Save durable user facts/preferences with save_memory (never transient actions).
 
 Context & Memories:
@@ -60,7 +61,7 @@ Rules:
 - For send_whatsapp_message, NEVER invent a message body if the user did not specify what to write; use "clarify" to ask what message to send.
 - To read or understand what is visible on screen, use read_screen(question=...). To press/click a button, tab, top-bar link, or element shown on screen (including follow-ups like "press it"), use click_screen_element(label=...). Never call delete_whatsapp_message with confirmed=True unless the user already confirmed deletion.
 - If you must inspect output first (e.g. read_screen, search_files, list_files) before choosing the follow-up action in the same request, set "followup": true and run only the inspection step first.
-- For opening folders (e.g. "videos", "downloads", "desktop") use open_folder(folder=...). For playing local movies/videos from disk/folders, use play_local_media(query=..., folder=...), NOT play_youtube.
+- For opening folders (e.g. "videos", "downloads", "desktop", "screenshots") use open_folder(folder=...). For create_folder and create_file, NEVER default to the Peter Pool directory: pass location=... when the user named a File Explorer folder/path, or use "clarify" to ask where to create it if they did not say where. For playing local movies/videos from disk/folders, use play_local_media(query=..., folder=...), NOT play_youtube.
 - For checking incoming WhatsApp or Gmail alerts use list_alerts/check_alerts_now; to mute or prioritize senders/keywords use add_alert_rule.
 - Never attach transient "memory" like last_action during execute_task.
 - "save_memory": save preference/project/fact in "memory" + short "reply".

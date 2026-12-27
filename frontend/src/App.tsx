@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ClipboardEvent } from 'react';
 import { MotionConfig } from 'motion/react';
 
 import {
   api,
   type AgentRunResponse,
   type ConversationMessage,
+  type ImageAnalyzeResponse,
   type StepResult,
 } from './api';
 import Aurora from './components/reactbits/Aurora/Aurora';
@@ -18,6 +19,7 @@ import {
   getBridge,
   getInitialViewMode,
   isTransparentQuery,
+  type PendingImageAttachment,
   type UiMessage,
   type ViewMode,
 } from './types/app';
@@ -37,6 +39,7 @@ export function App() {
   const [liveModelUsed, setLiveModelUsed] = useState('');
   const [liveSteps, setLiveSteps] = useState<StepResult[]>([]);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [pendingImage, setPendingImage] = useState<PendingImageAttachment | null>(null);
 
   const morphTimerRef = useRef<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -146,21 +149,78 @@ export function App() {
     voice.stopSpeaking();
     setActiveConvId(null);
     setMessages([]);
+    setPendingImage(prev => {
+      if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+      return null;
+    });
     ws.setPanelError(null);
   }, [voice, ws]);
+
+  const handleAttachImage = useCallback((file: File) => {
+    const previewUrl = URL.createObjectURL(file);
+    setPendingImage(prev => {
+      if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+      return { file, previewUrl, name: file.name || 'pasted-image.png' };
+    });
+  }, []);
+
+  const handleClearImage = useCallback(() => {
+    setPendingImage(prev => {
+      if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+      return null;
+    });
+  }, []);
+
+  const handlePasteImage = useCallback(
+    (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        if (item.type.startsWith('image/')) {
+          const file = item.getAsFile();
+          if (file) {
+            e.preventDefault();
+            handleAttachImage(file);
+            return;
+          }
+        }
+      }
+    },
+    [handleAttachImage],
+  );
 
   const handleSend = useCallback(
     async (promptOverride?: string, forceSpeak = false) => {
       const text = (promptOverride ?? input).trim();
-      if (!text || running) return;
+      const attached = !promptOverride ? pendingImage : null;
+      if ((!text && !attached) || running) return;
       if (!promptOverride) setInput('');
       ws.setPanelError(null);
 
-      setMessages(prev => [...prev, { id: `u-${Date.now()}`, role: 'user', content: text }]);
+      if (attached) {
+        setPendingImage(null);
+        setMessages(prev => [
+          ...prev,
+          {
+            id: `u-${Date.now()}`,
+            role: 'user',
+            content: text || `Extract text (OCR): ${attached.name}`,
+            imageUrl: attached.previewUrl,
+            imageName: attached.name,
+          },
+        ]);
+      } else {
+        setMessages(prev => [...prev, { id: `u-${Date.now()}`, role: 'user', content: text }]);
+      }
+
       voice.setVoiceProcessing(false);
       voice.setVoiceStageMsg('');
       setRunning(true);
-      setLiveStage({ agent: 'triage', message: 'Routing...' });
+      setLiveStage({
+        agent: attached ? 'vision' : 'triage',
+        message: attached ? `Reading ${attached.name}...` : 'Routing...',
+      });
       setLiveReply('');
       setLiveModelUsed('');
       setLiveSteps([]);
@@ -168,6 +228,26 @@ export function App() {
       const controller = new AbortController();
       abortRef.current = controller;
       try {
+        if (attached) {
+          const res = await api.analyzeImage(attached.file, text, 'auto', activeConvId, controller.signal);
+          setActiveConvId(res.conversation_id);
+          setMessages(prev => [
+            ...prev,
+            {
+              id: `a-${Date.now()}`,
+              role: 'assistant',
+              content: res.reply,
+              intent: 'vision',
+              modelUsed: res.model_used,
+            },
+          ]);
+          if ((voice.voiceOutput || forceSpeak) && res.reply) {
+            voice.speakText(res.reply, `auto-${Date.now()}`);
+          }
+          void ws.refreshSidebarData();
+          return;
+        }
+
         const res: AgentRunResponse = await api.runAgentStream(
           text,
           activeConvId,
@@ -213,7 +293,7 @@ export function App() {
         setLiveSteps([]);
       }
     },
-    [activeConvId, input, running, voice, ws],
+    [activeConvId, input, pendingImage, running, voice, ws],
   );
 
   sendRef.current = (text, forceSpeak) => {
@@ -281,6 +361,26 @@ export function App() {
     },
     onReminderTriggered: item => ws.pushReminderAlerts([item], false),
     onAlertTriggered: item => ws.pushAppAlerts([item], false),
+    onImageAnalyzed: (payload: ImageAnalyzeResponse) => {
+      if (typeof payload.conversation_id === 'number') setActiveConvId(payload.conversation_id);
+      const q = (payload.prompt || '').trim();
+      setMessages(prev => [
+        ...prev,
+        {
+          id: `u-ocr-${Date.now()}`,
+          role: 'user',
+          content: q ? `[Image: ${payload.filename}] ${q}` : `Extract text (OCR): ${payload.filename}`,
+        },
+        {
+          id: `a-ocr-${Date.now() + 1}`,
+          role: 'assistant',
+          content: payload.reply,
+          intent: 'vision',
+          modelUsed: payload.model_used,
+        },
+      ]);
+      void ws.refreshSidebarData();
+    },
   });
 
   return (
@@ -366,6 +466,10 @@ export function App() {
             ttsVoice={voice.ttsVoice}
             voicePresets={voice.voicePresets}
             onVoiceChange={voice.handleVoiceChange}
+            pendingImage={pendingImage}
+            onAttachImage={handleAttachImage}
+            onClearImage={handleClearImage}
+            onPasteImage={handlePasteImage}
           />
         )}
 
@@ -437,6 +541,10 @@ export function App() {
             input={input}
             onInputChange={setInput}
             onSend={text => void handleSend(text)}
+            pendingImage={pendingImage}
+            onAttachImage={handleAttachImage}
+            onClearImage={handleClearImage}
+            onPasteImage={handlePasteImage}
             workspaceDrawerProps={{
               rightTab: ws.rightTab,
               onRightTabChange: ws.setRightTab,

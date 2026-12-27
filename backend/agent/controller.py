@@ -16,6 +16,7 @@ from backend.llm.model_router import ModelRouter
 from backend.memory.conversation import ConversationManager
 from backend.memory.long_term import LongTermMemory
 from backend.memory.task_memory import TaskMemory
+from backend.tools import files
 from backend.tools.registry import ToolRegistry
 from backend.tools.screen import _sanitize_plain_text
 
@@ -99,6 +100,7 @@ class AgentController:
         self._active_folders: dict[int, str] = {}
         self._active_screen_windows: dict[int, str] = {}
         self._pending_confirmations: dict[int, ActionCall] = {}
+        self._pending_creations: dict[int, dict[str, Any]] = {}
 
     def _try_fast_plan(
         self,
@@ -281,6 +283,95 @@ class AgentController:
                 )
         return plan
 
+    @staticmethod
+    def _has_explicit_creation_location(user_message: str, path: str, location: str) -> bool:
+        if location.strip():
+            return True
+        if re.search(r"[/\\:]", path):
+            return True
+        if re.search(r"(?:[a-zA-Z]:[/\\]|[/\\])", user_message):
+            return True
+        low = user_message.lower()
+        return bool(
+            re.search(
+                r"\b(?:in|on|at|inside|under|into)\s+(?:the\s+|my\s+)?(?:desktop|downloads?|documents?|docs|videos?|pictures?|photos?|music|screenshots?|peter\s+pool\s+screenshots|workspace|onedrive|home|folder|directory|here)\b",
+                low,
+            )
+        )
+
+    def _gate_creation_location(
+        self,
+        conv_id: int,
+        plan: AgentPlan,
+        user_message: str,
+        findings_count: int = 0,
+    ) -> AgentPlan:
+        """Ask where in File Explorer to create files/folders when no destination was provided."""
+        if plan.intent != "execute_task" or not plan.actions:
+            return plan
+        low_msg = user_message.lower()
+        create_acts = [a for a in plan.actions if a.tool in ("create_folder", "create_file")]
+        if not create_acts:
+            return plan
+
+        missing_targets: list[str] = []
+        for act in create_acts:
+            raw_path = str(act.arguments.get("path") or "").strip()
+            raw_loc = str(act.arguments.get("location") or "").strip()
+            if self._has_explicit_creation_location(user_message, raw_path, raw_loc):
+                continue
+            # Allow workspace summary writes when Researcher matched workspace files and user didn't ask to create a file/folder
+            if (
+                act.tool == "create_file"
+                and findings_count > 0
+                and not re.search(r"\b(?:create|make|new)\b", low_msg)
+            ):
+                continue
+            kind = "folder" if act.tool == "create_folder" else "file"
+            missing_targets.append(f"{kind} '{raw_path}'" if raw_path else kind)
+
+        if not missing_targets:
+            return plan
+
+        self._pending_creations[conv_id] = {
+            "actions": list(plan.actions),
+            "original_message": user_message,
+        }
+        what = " and ".join(missing_targets[:2])
+        return AgentPlan(
+            intent="clarify",
+            reply=(
+                f"Where in File Explorer should I create {what}? "
+                "(For example: Desktop, Downloads, Documents, Videos, Pictures, or a full folder path)"
+            ),
+            actions=[],
+        )
+
+    @staticmethod
+    def _parse_location_reply(reply_text: str) -> str | None:
+        cleaned = reply_text.strip().rstrip(".!?").strip()
+        if not cleaned or len(cleaned) > 160:
+            return None
+        cleaned = re.sub(
+            r"^(?:create\s+(?:it\s+)?|put\s+(?:it\s+)?|save\s+(?:it\s+)?)?(?:in|on|at|inside|under|into)\s+",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        ).strip()
+        cleaned = re.sub(r"^(?:the|my)\s+", "", cleaned, flags=re.IGNORECASE).strip()
+        if not cleaned:
+            return None
+        low = cleaned.lower()
+        if low.startswith(("open ", "play ", "what ", "who ", "how ", "check ", "list ", "show ", "remind ", "remember ", "send ", "message ", "delete ")):
+            return None
+        try:
+            files.resolve_creatable_dir(cleaned)
+            return cleaned
+        except PermissionError:
+            return cleaned
+        except Exception:
+            return None
+
     def _stream_chat_reply(
         self,
         user_message: str,
@@ -390,9 +481,13 @@ class AgentController:
 
         lower_msg = user_message.strip().lower()
         pending_action = self._pending_confirmations.get(conv_id)
+        pending_creation = self._pending_creations.get(conv_id)
         fast_plan: AgentPlan | None = None
         context_text = "None."
+        findings_count = 0
+        plan_user_message = user_message
         model_used = "local · fast-path"
+        resolved_pending_creation = False
 
         if pending_action is not None:
             if lower_msg in ("yes", "yes please", "confirm", "yes delete", "delete it", "ok", "okay", "do it", "proceed"):
@@ -406,7 +501,29 @@ class AgentController:
                 self._pending_confirmations.pop(conv_id, None)
                 pending_action = None
 
-        if pending_action is None:
+        if pending_action is None and pending_creation is not None:
+            if lower_msg in ("no", "cancel", "stop", "nevermind", "nope", "dont", "don't"):
+                self._pending_creations.pop(conv_id, None)
+                plan = AgentPlan(intent="chat", reply="Cancelled creating the file or folder.")
+                resolved_pending_creation = True
+            else:
+                loc_choice = self._parse_location_reply(user_message)
+                self._pending_creations.pop(conv_id, None)
+                if loc_choice is not None:
+                    updated_actions: list[ActionCall] = []
+                    for act in pending_creation["actions"]:
+                        if act.tool in ("create_folder", "create_file") and not str(act.arguments.get("location") or "").strip():
+                            new_args = dict(act.arguments)
+                            new_args["location"] = loc_choice
+                            updated_actions.append(ActionCall(tool=act.tool, arguments=new_args))
+                        else:
+                            updated_actions.append(act)
+                    plan = AgentPlan(intent="execute_task", actions=updated_actions)
+                    plan_user_message = str(pending_creation.get("original_message") or user_message)
+                    resolved_pending_creation = True
+                    yield {"type": "stage", "agent": "triage", "message": f"Creating in {loc_choice}..."}
+
+        if pending_action is None and not resolved_pending_creation:
             yield {"type": "stage", "agent": "triage", "message": "Checking fast-path rules..."}
             fast_plan = self._try_fast_plan(
                 user_message,
@@ -431,6 +548,7 @@ class AgentController:
             else:
                 yield {"type": "stage", "agent": "researcher", "message": "Searching memories & workspace files..."}
                 findings = self.researcher.gather(user_message)
+                findings_count = len(findings.get("files", []))
                 context_text = self.researcher.format_context(findings)
 
                 tier_label = (
@@ -448,6 +566,8 @@ class AgentController:
                 model_used = self._planner_adapter.last_model_used or tier_label
 
         plan = self._gate_confirmation(conv_id, plan)
+        if not resolved_pending_creation:
+            plan = self._gate_creation_location(conv_id, plan, user_message, findings_count=findings_count)
 
         saved_memory: dict[str, Any] | None = None
         if (
@@ -475,7 +595,7 @@ class AgentController:
                 break
 
             enriched_actions: list[ActionCall] = []
-            for ev, built in self._enrich_actions(plan.actions, user_message, conv_id, context_text):
+            for ev, built in self._enrich_actions(plan.actions, plan_user_message, conv_id, context_text):
                 if ev is not None:
                     yield ev
                 else:

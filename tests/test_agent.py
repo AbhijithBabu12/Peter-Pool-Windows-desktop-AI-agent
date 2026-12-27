@@ -251,6 +251,16 @@ def test_deterministic_fast_paths_apps_folder_memory_and_reminder(isolated_env, 
 
     r_folder = client.post("/agent/run", json={"message": "create folder Demo Work"})
     assert r_folder.status_code == 200
+    folder_body = r_folder.json()
+    assert folder_body["intent"] == "clarify"
+    assert "where in file explorer" in folder_body["reply"].lower()
+    assert not (workspace / "Demo Work").exists()
+
+    r_folder_loc = client.post(
+        "/agent/run",
+        json={"conversation_id": folder_body["conversation_id"], "message": "workspace"},
+    )
+    assert r_folder_loc.status_code == 200
     assert (workspace / "Demo Work").is_dir()
 
     r_mem = client.post("/agent/run", json={"message": "Remember that I prefer Python"})
@@ -606,3 +616,58 @@ def test_native_cloud_tool_calling_and_schema(isolated_env, monkeypatch):
     data = resp.json()
     assert [s["tool"] for s in data["steps"]] == ["read_screen", "click_screen_element"]
     assert "Clicked 'Open Auctions' in Brave." in data["reply"]
+
+
+def test_screenshots_dir_auto_created_in_pictures(tmp_path, monkeypatch):
+    from PIL import Image
+    from backend.tools import desktop
+
+    fake_pictures = tmp_path / "OneDrive" / "Pictures"
+    fake_pictures.mkdir(parents=True)
+    monkeypatch.setattr(files, "get_known_user_folder", lambda kind: fake_pictures)
+
+    shots_dir = files.get_screenshots_dir()
+    assert shots_dir == (fake_pictures / "Peter_pool_screenshots").resolve()
+    assert shots_dir.is_dir()
+
+    monkeypatch.setattr(desktop.ImageGrab, "grab", lambda all_screens=True: Image.new("RGB", (64, 48), "navy"))
+    out = desktop.take_screenshot("unit_test_shot")
+    assert Path(out["path"]).parent == shots_dir
+    assert Path(out["path"]).is_file()
+
+
+def test_create_file_and_folder_asks_where_or_uses_explicit_explorer_location(isolated_env, tmp_path):
+    _, workspace, db_path = isolated_env
+    settings = Settings(DB_PATH=str(db_path), ALLOWED_DIRECTORIES=str(workspace))
+    explorer_dir = tmp_path / "DesktopTarget"
+    explorer_dir.mkdir(parents=True)
+
+    fake_llm = FakeMobileLLM(responses=[])
+    client = TestClient(create_app(settings=settings, llm_client=fake_llm, enable_scheduler=False))
+
+    # 1) Un-located file creation asks explicitly where to save and avoids repo workspace
+    r_ask = client.post("/agent/run", json={"message": "create a file todo.txt saying buy milk"})
+    assert r_ask.status_code == 200
+    body_ask = r_ask.json()
+    assert body_ask["intent"] == "clarify"
+    assert "where in file explorer" in body_ask["reply"].lower()
+    assert not (workspace / "todo.txt").exists()
+
+    # 2) Replying with a File Explorer location creates it there
+    r_reply = client.post(
+        "/agent/run",
+        json={"conversation_id": body_ask["conversation_id"], "message": f"in {explorer_dir}"},
+    )
+    assert r_reply.status_code == 200
+    assert (explorer_dir / "todo.txt").read_text(encoding="utf-8") == "buy milk"
+    assert not (workspace / "todo.txt").exists()
+
+    # 3) Located folder creation works in one turn without asking
+    r_direct = client.post(
+        "/agent/run",
+        json={"message": f"create folder ClientDocs in {explorer_dir}"},
+    )
+    assert r_direct.status_code == 200
+    assert (explorer_dir / "ClientDocs").is_dir()
+    assert not (workspace / "ClientDocs").exists()
+    assert len(fake_llm.calls) == 0

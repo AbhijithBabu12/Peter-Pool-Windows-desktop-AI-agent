@@ -5,6 +5,7 @@ import re
 import subprocess
 from pathlib import Path
 from typing import Any
+import winreg
 
 from backend.config import get_settings
 
@@ -26,10 +27,65 @@ _USER_LIBRARY_SUBDIRS: dict[str, str] = {
     "docs": "Documents",
     "desktop": "Desktop",
     "pictures": "Pictures",
+    "picture": "Pictures",
     "photos": "Pictures",
     "music": "Music",
     "songs": "Music",
 }
+
+_WIN_SHELL_FOLDER_KEYS: dict[str, str] = {
+    "Pictures": "My Pictures",
+    "Desktop": "Desktop",
+    "Documents": "Personal",
+    "Downloads": "{374DE290-123F-4565-9164-39C4925E467B}",
+    "Videos": "My Video",
+    "Music": "My Music",
+}
+
+_BLOCKED_SYSTEM_PREFIXES = (
+    r"c:\windows",
+    r"c:\program files",
+    r"c:\program files (x86)",
+    r"c:\programdata",
+)
+
+
+def get_known_user_folder(kind: str) -> Path:
+    """Resolve user's real Windows library folder (handles OneDrive redirection cleanly)."""
+    canonical = _USER_LIBRARY_SUBDIRS.get(kind.strip().lower(), kind.strip().title())
+    home = Path.home()
+    if home.resolve() != Path(os.path.expanduser("~")).resolve():
+        for cand in (home / "OneDrive" / canonical, home / canonical):
+            if cand.is_dir():
+                return cand.resolve()
+        return (home / canonical).resolve()
+
+    reg_key = _WIN_SHELL_FOLDER_KEYS.get(canonical)
+    if reg_key:
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+            ) as key:
+                raw_val, _ = winreg.QueryValueEx(key, reg_key)
+                expanded = Path(os.path.expandvars(str(raw_val))).expanduser()
+                if expanded.is_dir():
+                    return expanded.resolve()
+        except OSError:
+            pass
+
+    for cand in (home / "OneDrive" / canonical, home / canonical):
+        if cand.is_dir():
+            return cand.resolve()
+    return (home / canonical).resolve()
+
+
+def get_screenshots_dir() -> Path:
+    """Ensure and return the user's Pictures/Peter_pool_screenshots folder."""
+    base = get_known_user_folder("pictures")
+    target = (base / "Peter_pool_screenshots").resolve()
+    target.mkdir(parents=True, exist_ok=True)
+    return target
 
 
 def resolve_safe_path(raw_path: str, allowed_dirs: list[Path] | None = None) -> Path:
@@ -55,8 +111,111 @@ def resolve_safe_path(raw_path: str, allowed_dirs: list[Path] | None = None) -> 
     )
 
 
-def create_folder(path: str, allowed_dirs: list[Path] | None = None) -> dict[str, Any]:
-    target = resolve_safe_path(path, allowed_dirs=allowed_dirs)
+def _is_blocked_system_path(candidate: Path) -> bool:
+    low = str(candidate.resolve()).lower().rstrip("\\/")
+    return any(low == prefix or low.startswith(prefix + "\\") for prefix in _BLOCKED_SYSTEM_PREFIXES)
+
+
+def resolve_creatable_dir(location: str, allowed_dirs: list[Path] | None = None) -> Path:
+    """Resolve a File Explorer target folder for creating files/folders (Desktop, Downloads, full path, etc.)."""
+    cleaned = _clean_folder_alias(location)
+    low = cleaned.lower()
+    if not cleaned:
+        raise ValueError("Creation location cannot be empty.")
+    if ".." in Path(location).parts:
+        raise PermissionError(f"Access denied for '{location}'. Parent traversal is not allowed.")
+
+    if low in ("workspace", "peter pool workspace"):
+        dirs = allowed_dirs or get_settings().resolved_allowed_dirs()
+        dirs[0].mkdir(parents=True, exist_ok=True)
+        return dirs[0].resolve()
+    if low in ("home", "user"):
+        return Path.home().resolve()
+    if low in ("peter_pool_screenshots", "peter pool screenshots", "screenshots"):
+        return get_screenshots_dir()
+    if low in _USER_LIBRARY_SUBDIRS:
+        target = get_known_user_folder(low)
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+
+    # Support "<subfolder> in <library>"
+    in_match = re.fullmatch(r"(.+?)\s+(?:in|inside|under)\s+(.+)", cleaned, flags=re.IGNORECASE)
+    if in_match:
+        sub = _clean_folder_alias(in_match.group(1))
+        base_dir = resolve_creatable_dir(in_match.group(2), allowed_dirs=allowed_dirs)
+        if ".." in Path(sub).parts:
+            raise PermissionError(f"Access denied for '{location}'.")
+        return (base_dir / sub).resolve()
+
+    cand = Path(cleaned).expanduser()
+    if cand.is_absolute():
+        resolved = cand.resolve()
+        if _is_blocked_system_path(resolved):
+            raise PermissionError(f"Access denied for system path '{location}'.")
+        return resolved
+
+    # Relative subfolder inside known user libraries or allowed dirs
+    for root in _user_library_roots(allowed_dirs):
+        try:
+            for item in root.iterdir():
+                if item.is_dir() and low == item.name.lower():
+                    return item.resolve()
+        except OSError:
+            continue
+    return _resolve_user_folder(cleaned, allowed_dirs=allowed_dirs)
+
+
+def _resolve_create_target(
+    path: str,
+    location: str = "",
+    allowed_dirs: list[Path] | None = None,
+) -> Path:
+    cleaned = path.strip()
+    if not cleaned:
+        raise ValueError("Path cannot be empty.")
+    if ".." in Path(cleaned).parts:
+        raise PermissionError(f"Access denied for '{path}'. Parent traversal is not allowed.")
+
+    if not location.strip() and allowed_dirs is not None:
+        return resolve_safe_path(cleaned, allowed_dirs=allowed_dirs)
+
+    if location.strip():
+        base_dir = resolve_creatable_dir(location, allowed_dirs=allowed_dirs)
+        cand = Path(cleaned)
+        target = cand.resolve() if cand.is_absolute() else (base_dir / cand).resolve()
+        if _is_blocked_system_path(target) or (not cand.is_absolute() and not target.is_relative_to(base_dir)):
+            raise PermissionError(f"Access denied for '{path}' inside '{location}'.")
+        return target
+
+    # Explicit user library prefix (e.g. "Desktop/notes.txt" or "C:\\Users\\...\\foo")
+    cand = Path(cleaned).expanduser()
+    if cand.is_absolute():
+        resolved = cand.resolve()
+        if _is_blocked_system_path(resolved):
+            raise PermissionError(f"Access denied for system path '{path}'.")
+        user_roots = _user_library_roots(allowed_dirs)
+        if any(resolved.is_relative_to(root) for root in user_roots):
+            return resolved
+        return resolve_safe_path(cleaned, allowed_dirs=allowed_dirs)
+
+    first_part = cand.parts[0].lower() if cand.parts else ""
+    if first_part in _USER_LIBRARY_SUBDIRS and len(cand.parts) >= 2:
+        base_dir = get_known_user_folder(first_part)
+        rel_tail = Path(*cand.parts[1:])
+        target = (base_dir / rel_tail).resolve()
+        if not target.is_relative_to(base_dir):
+            raise PermissionError(f"Access denied for '{path}'.")
+        return target
+
+    return resolve_safe_path(cleaned, allowed_dirs=allowed_dirs)
+
+
+def create_folder(
+    path: str,
+    location: str = "",
+    allowed_dirs: list[Path] | None = None,
+) -> dict[str, Any]:
+    target = _resolve_create_target(path, location=location, allowed_dirs=allowed_dirs)
     target.mkdir(parents=True, exist_ok=True)
     return {"path": str(target), "created": True}
 
@@ -64,9 +223,10 @@ def create_folder(path: str, allowed_dirs: list[Path] | None = None) -> dict[str
 def create_file(
     path: str,
     content: str = "",
+    location: str = "",
     allowed_dirs: list[Path] | None = None,
 ) -> dict[str, Any]:
-    target = resolve_safe_path(path, allowed_dirs=allowed_dirs)
+    target = _resolve_create_target(path, location=location, allowed_dirs=allowed_dirs)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
     return {"path": str(target), "bytes_written": len(content.encode("utf-8"))}
@@ -117,9 +277,9 @@ def _user_library_roots(allowed_dirs: list[Path] | None = None) -> list[Path]:
     dirs = list(allowed_dirs or get_settings().resolved_allowed_dirs())
     home = Path.home()
     for sub in ("Videos", "Downloads", "Documents", "Desktop", "Pictures", "Music"):
-        cand = (home / sub).resolve()
-        if cand.exists() and cand not in dirs:
-            dirs.append(cand)
+        for cand in (get_known_user_folder(sub), (home / sub).resolve()):
+            if cand.exists() and cand not in dirs:
+                dirs.append(cand)
     return dirs
 
 
@@ -139,9 +299,11 @@ def _resolve_user_folder(raw_folder: str, allowed_dirs: list[Path] | None = None
         return dirs[0].resolve()
     if low in ("home", "user"):
         return home.resolve()
+    if low in ("peter_pool_screenshots", "peter pool screenshots", "screenshots"):
+        return get_screenshots_dir()
 
     if low in _USER_LIBRARY_SUBDIRS:
-        target = (home / _USER_LIBRARY_SUBDIRS[low]).resolve()
+        target = get_known_user_folder(low)
         if target.is_dir():
             return target
         raise FileNotFoundError(f"Folder '{target}' does not exist.")

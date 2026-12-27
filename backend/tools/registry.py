@@ -232,14 +232,14 @@ class ToolRegistry:
             ),
             "create_folder": ToolSpec(
                 name="create_folder",
-                signature="create_folder(path: str)",
-                description="Create a folder inside allowed workspace.",
+                signature="create_folder(path: str, location?: str)",
+                description="Create a folder in the specified File Explorer location (e.g. Desktop, Downloads, Documents, or explicit path).",
                 handler=files.create_folder,
             ),
             "open_folder": ToolSpec(
                 name="open_folder",
                 signature="open_folder(folder: str)",
-                description="Open a user folder (videos, downloads, documents, desktop, music, workspace, or subfolder) in File Explorer.",
+                description="Open a user folder (videos, downloads, documents, desktop, music, screenshots, workspace, or subfolder) in File Explorer.",
                 handler=lambda folder: files.open_folder(folder=folder),
             ),
             "play_local_media": ToolSpec(
@@ -250,8 +250,8 @@ class ToolRegistry:
             ),
             "create_file": ToolSpec(
                 name="create_file",
-                signature="create_file(path: str, content?: str)",
-                description="Create/overwrite a file inside allowed workspace.",
+                signature="create_file(path: str, content?: str, location?: str)",
+                description="Create/overwrite a file in the specified File Explorer location (Desktop, Downloads, Documents, or explicit path).",
                 handler=files.create_file,
             ),
             "write_file": ToolSpec(

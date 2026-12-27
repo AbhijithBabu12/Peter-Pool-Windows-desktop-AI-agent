@@ -27,7 +27,9 @@ AC_SRC_ALPHA = 0x01
 ULW_ALPHA = 0x02
 TME_LEAVE = 0x00000002
 WM_MOUSELEAVE = 0x02A3
+WM_DROPFILES = 0x0233
 HTCAPTION = 2
+IMAGE_DROP_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".jfif"})
 
 ROOT_DIR = Path(__file__).resolve().parent
 LOGO_CANDIDATES = (
@@ -193,6 +195,7 @@ class NativeDynamicIsland:
         on_overlay: Callable[[], None] | None = None,
         on_close: Callable[[], None] | None = None,
         on_wake_toggle: Callable[[], None] | None = None,
+        on_file_drop: Callable[[str], None] | None = None,
         wake_enabled: bool = False,
     ) -> None:
         self.on_new_chat = on_new_chat
@@ -200,6 +203,7 @@ class NativeDynamicIsland:
         self.on_overlay = on_overlay
         self.on_close = on_close
         self.on_wake_toggle = on_wake_toggle
+        self.on_file_drop = on_file_drop
 
         self.hwnd: int = 0
         self.visible: bool = False
@@ -933,6 +937,15 @@ class NativeDynamicIsland:
             hinst,
             None,
         )
+        try:
+            shell32 = ctypes.windll.shell32
+            shell32.DragAcceptFiles.argtypes = [wintypes.HWND, wintypes.BOOL]
+            shell32.DragQueryFileW.argtypes = [ctypes.c_void_p, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
+            shell32.DragQueryFileW.restype = wintypes.UINT
+            shell32.DragFinish.argtypes = [ctypes.c_void_p]
+            shell32.DragAcceptFiles(self.hwnd, True)
+        except Exception:
+            pass
         self._paint()
         if initially_visible:
             self.visible = True
@@ -1069,6 +1082,10 @@ class NativeDynamicIsland:
                     self._paint()
             return 0
 
+        if msg == WM_DROPFILES:
+            self._handle_drop_files(wparam)
+            return 0
+
         if msg == win32con.WM_CLOSE:
             win32gui.DestroyWindow(hwnd)
             return 0
@@ -1079,3 +1096,31 @@ class NativeDynamicIsland:
             return 0
 
         return win32gui.DefWindowProc(hwnd, msg, wparam, lparam)
+
+    def _handle_drop_files(self, hdrop: int) -> None:
+        """Accept dragged image files onto the Dynamic Island or Punch Hole for instant OCR."""
+        paths: list[str] = []
+        try:
+            shell32 = ctypes.windll.shell32
+            hdrop_ptr = ctypes.c_void_p(hdrop)
+            count = shell32.DragQueryFileW(hdrop_ptr, 0xFFFFFFFF, None, 0)
+            for idx in range(count):
+                length = shell32.DragQueryFileW(hdrop_ptr, idx, None, 0)
+                if length <= 0:
+                    continue
+                buf = ctypes.create_unicode_buffer(length + 2)
+                shell32.DragQueryFileW(hdrop_ptr, idx, buf, length + 2)
+                if buf.value:
+                    paths.append(buf.value)
+            shell32.DragFinish(hdrop_ptr)
+        except Exception:
+            pass
+
+        if not paths:
+            return
+        image_path = next((p for p in paths if Path(p).suffix.lower() in IMAGE_DROP_EXTS), "")
+        if not image_path:
+            self.set_state(running=False, status_text="Drop an image (.png, .jpg, .webp) to run OCR.")
+            return
+        if self.on_file_drop is not None:
+            threading.Thread(target=self.on_file_drop, args=(image_path,), daemon=True).start()

@@ -1,8 +1,9 @@
-import type { RefObject } from 'react';
+import { useRef, useState, type ClipboardEvent, type DragEvent, type RefObject } from 'react';
 import {
   Bell,
   Check,
   Copy,
+  ImagePlus,
   LayoutGrid,
   Mail,
   MessageCircle,
@@ -19,7 +20,14 @@ import { MicToggle } from './MicToggle';
 import { ProviderAndModelControls } from './ModelPicker';
 import { SpecularSendButton } from './SpecularSendButton';
 import { StepBadge } from './StepBadge';
-import { getBridge, type ProviderChoice, type UiMessage, type ViewMode, type VoicePreset } from '../types/app';
+import {
+  getBridge,
+  type PendingImageAttachment,
+  type ProviderChoice,
+  type UiMessage,
+  type ViewMode,
+  type VoicePreset,
+} from '../types/app';
 
 export interface OverlayViewProps {
   floatingTransparent: boolean;
@@ -63,6 +71,10 @@ export interface OverlayViewProps {
   ttsVoice: string;
   voicePresets: VoicePreset[];
   onVoiceChange: (voiceId: string) => void;
+  pendingImage: PendingImageAttachment | null;
+  onAttachImage: (file: File) => void;
+  onClearImage: () => void;
+  onPasteImage: (e: ClipboardEvent) => void;
 }
 
 export function OverlayView({
@@ -107,9 +119,34 @@ export function OverlayView({
   ttsVoice,
   voicePresets,
   onVoiceChange,
+  pendingImage,
+  onAttachImage,
+  onClearImage,
+  onPasteImage,
 }: OverlayViewProps) {
+  const [dragOver, setDragOver] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragOver(false);
+    const file = e.dataTransfer?.files?.[0];
+    if (file && (file.type.startsWith('image/') || /\.(png|jpe?g|webp|bmp|gif|jfif)$/i.test(file.name))) {
+      onAttachImage(file);
+      hudInputRef.current?.focus();
+    }
+  };
+
   return (
     <div
+      onDragOver={e => {
+        e.preventDefault();
+        if (!dragOver) setDragOver(true);
+      }}
+      onDragLeave={e => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOver(false);
+      }}
+      onDrop={handleDrop}
       className={`relative z-10 mx-auto flex flex-col overflow-hidden ${
         floatingTransparent
           ? 'w-full gap-0 bg-[#0b0b0b] p-0'
@@ -122,7 +159,7 @@ export function OverlayView({
           floatingTransparent
             ? 'border border-white/[0.12]'
             : 'rounded-[28px] border border-white/[0.14] shadow-[0_24px_64px_-12px_rgba(0,0,0,0.75)]'
-        } ${morphClass}`}
+        } ${dragOver ? 'ring-1 ring-emerald-400/70' : ''} ${morphClass}`}
       >
         {/* Top Bar inside Dark Overlay (draggable in desktop overlay) */}
         <div className="pywebview-drag-region flex cursor-move flex-nowrap items-center justify-between gap-2 border-b border-white/[0.08] px-3.5 py-2">
@@ -236,6 +273,29 @@ export function OverlayView({
         )}
 
         <div className="px-5 pb-3 pt-3">
+          {pendingImage && (
+            <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-[#161618] px-2.5 py-1.5 text-xs">
+              <div className="flex min-w-0 items-center gap-2">
+                <img
+                  src={pendingImage.previewUrl}
+                  alt={pendingImage.name}
+                  className="h-8 w-8 shrink-0 rounded-lg object-cover ring-1 ring-white/15"
+                />
+                <div className="min-w-0">
+                  <p className="truncate font-medium text-neutral-100">{pendingImage.name}</p>
+                  <p className="text-[10px] text-emerald-400">Ready for OCR & vision</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onClearImage}
+                title="Remove attached image"
+                className="rounded-lg p-1 text-neutral-400 hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
           <form
             onSubmit={e => {
               e.preventDefault();
@@ -244,23 +304,47 @@ export function OverlayView({
             className="flex items-center gap-2 rounded-2xl border border-white/[0.09] bg-[#141414] px-3.5 py-1.5"
           >
             <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={e => {
+                const f = e.target.files?.[0];
+                if (f) onAttachImage(f);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              title="Upload image or screenshot for OCR (or paste Ctrl+V / drop)"
+              className="btn-interactive flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-neutral-400 hover:bg-white/[0.08] hover:text-white"
+            >
+              <ImagePlus className="h-4 w-4" />
+            </button>
+            <input
               ref={hudInputRef}
               type="text"
               value={input}
               onChange={e => onInputChange(e.target.value)}
+              onPaste={onPasteImage}
               placeholder={
-                listening
-                  ? 'Listening... stops automatically when you pause'
-                  : voiceProcessing
-                    ? voiceStageMsg || 'Processing voice prompt...'
-                    : 'Command, open app, play video, or ask...'
+                dragOver
+                  ? 'Drop screenshot or image for OCR...'
+                  : pendingImage
+                    ? 'Ask about this image or press Run for OCR...'
+                    : listening
+                      ? 'Listening... stops automatically when you pause'
+                      : voiceProcessing
+                        ? voiceStageMsg || 'Processing voice prompt...'
+                        : 'Command, paste screenshot (Ctrl+V), or ask...'
               }
               className="h-9 min-w-0 flex-1 bg-transparent text-sm text-white placeholder-neutral-500 focus:outline-none"
             />
             <SpecularSendButton
               compact
               running={running || voiceProcessing}
-              canSend={Boolean(input.trim())}
+              canSend={Boolean(input.trim() || pendingImage)}
               onStop={onStopRunning}
             />
           </form>

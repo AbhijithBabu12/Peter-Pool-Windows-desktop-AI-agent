@@ -138,7 +138,7 @@ def try_fast_plan(
         text,
         flags=re.IGNORECASE,
     ) or re.fullmatch(
-        r"(?:please\s+)?(?:open|go\s+to|navigate\s+to|show|browse)\s+(?:the\s+|my\s+)?(videos|downloads|documents|desktop|pictures|music|workspace)[.!?]?",
+        r"(?:please\s+)?(?:open|go\s+to|navigate\s+to|show|browse)\s+(?:the\s+|my\s+)?(videos|downloads|documents|desktop|pictures|music|screenshots|peter\s+pool\s+screenshots|workspace)[.!?]?",
         text,
         flags=re.IGNORECASE,
     )
@@ -467,9 +467,50 @@ def try_fast_plan(
         except ValueError:
             pass
 
-    # 14. Workspace folder / files / reminders / alerts / memory
+    # 14. File Explorer folders / files / reminders / alerts / memory
+    folder_loc_first = re.fullmatch(
+        r"(?:please\s+)?(?:create|make|new)\s+(?:a\s+)?(?:new\s+)?folder\s+(?:in|on|at|inside|under)\s+(?:the\s+|my\s+)?[\"']?([^\"'\n]{1,80}?)[\"']?\s+(?:called|named)\s+[\"']?([^\"'\n]{1,80})[\"']?[.!?]?",
+        text,
+        flags=re.IGNORECASE,
+    )
+    folder_located = (
+        None
+        if folder_loc_first
+        else re.fullmatch(
+            r"(?:please\s+)?(?:create|make|new)\s+(?:a\s+)?(?:new\s+)?folder\s+(?:called\s+|named\s+)?[\"']?([^\"'\n]{1,80}?)[\"']?\s+(?:in|on|at|inside|under)\s+(?:the\s+|my\s+)?[\"']?([^\"'\n]{1,120})[\"']?[.!?]?",
+            text,
+            flags=re.IGNORECASE,
+        )
+    )
+    if folder_loc_first and " and " not in lower:
+        return AgentPlan(
+            intent="execute_task",
+            actions=[
+                ActionCall(
+                    tool="create_folder",
+                    arguments={
+                        "path": folder_loc_first.group(2).strip(),
+                        "location": folder_loc_first.group(1).strip(),
+                    },
+                )
+            ],
+        )
+    if folder_located and " and " not in lower:
+        return AgentPlan(
+            intent="execute_task",
+            actions=[
+                ActionCall(
+                    tool="create_folder",
+                    arguments={
+                        "path": folder_located.group(1).strip(),
+                        "location": folder_located.group(2).strip(),
+                    },
+                )
+            ],
+        )
+
     folder_match = re.fullmatch(
-        r"(?:please\s+)?(?:create|make|new)\s+(?:a\s+)?folder\s+(?:called\s+|named\s+)?[\"']?([^\"'\n]{1,80})[\"']?[.!?]?",
+        r"(?:please\s+)?(?:create|make|new)\s+(?:a\s+)?(?:new\s+)?folder\s+(?:called\s+|named\s+)?[\"']?([^\"'\n]{1,80})[\"']?[.!?]?",
         text,
         flags=re.IGNORECASE,
     )
@@ -477,6 +518,41 @@ def try_fast_plan(
         return AgentPlan(
             intent="execute_task",
             actions=[ActionCall(tool="create_folder", arguments={"path": folder_match.group(1).strip()})],
+        )
+
+    file_located = re.fullmatch(
+        r"(?:please\s+)?(?:create|make|new)\s+(?:a\s+)?(?:new\s+)?(?:text\s+)?file\s+(?:called\s+|named\s+)?[\"']?([^\"'\n]{1,80}?)[\"']?\s+(?:in|on|at|inside|under)\s+(?:the\s+|my\s+)?[\"']?([^\"'\n]{1,120}?)[\"']?(?:\s+(?:saying|with(?:\s+content)?)\s+[\"']?(.+?)[\"']?)?[.!?]?",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if file_located and " and " not in lower:
+        f_args: dict[str, str] = {
+            "path": file_located.group(1).strip(),
+            "location": file_located.group(2).strip(),
+        }
+        if file_located.group(3):
+            f_args["content"] = file_located.group(3).strip()
+        return AgentPlan(
+            intent="execute_task",
+            actions=[ActionCall(tool="create_file", arguments=f_args)],
+        )
+
+    file_unlocated = re.fullmatch(
+        r"(?:please\s+)?(?:create|make|new)\s+(?:a\s+)?(?:new\s+)?(?:text\s+)?file\s+(?:called\s+|named\s+)?[\"']?([^\"'\n]{1,80}?)[\"']?(?:\s+(?:saying|with(?:\s+content)?)\s+[\"']?(.+?)[\"']?)?[.!?]?",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if (
+        file_unlocated
+        and " and " not in lower
+        and not re.search(r"\b(?:to\s+\w+|about\s+\w+)\b", file_unlocated.group(1), flags=re.IGNORECASE)
+    ):
+        f_args = {"path": file_unlocated.group(1).strip()}
+        if file_unlocated.group(2):
+            f_args["content"] = file_unlocated.group(2).strip()
+        return AgentPlan(
+            intent="execute_task",
+            actions=[ActionCall(tool="create_file", arguments=f_args)],
         )
 
     list_dir_match = re.fullmatch(

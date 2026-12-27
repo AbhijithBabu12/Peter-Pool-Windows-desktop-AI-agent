@@ -9,7 +9,7 @@ import win32clipboard
 import win32con
 from PIL import ImageGrab
 
-from backend.tools.files import resolve_safe_path
+from backend.tools.files import get_screenshots_dir, resolve_safe_path
 from backend.tools.keyboard import (
     INPUT_KEYBOARD,
     KEYEVENTF_KEYUP,
@@ -127,21 +127,34 @@ def take_screenshot(
     filename: str = "",
     allowed_dirs: list[Path] | None = None,
 ) -> dict[str, Any]:
-    """Capture a full-screen PNG into the allowed workspace's screenshots folder."""
+    """Capture a full-screen PNG into the user's Pictures/Peter_pool_screenshots folder."""
     clean_name = filename.strip()
-    if not clean_name:
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        clean_name = f"screenshots/screenshot_{stamp}.png"
-    elif "/" not in clean_name and "\\" not in clean_name:
-        clean_name = f"screenshots/{clean_name}"
-    if not clean_name.lower().endswith(".png"):
-        clean_name = f"{clean_name}.png"
+    if allowed_dirs is None:
+        shots_dir = get_screenshots_dir()
+        if not clean_name:
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            leaf = f"screenshot_{stamp}.png"
+        else:
+            leaf = Path(clean_name).name
+        if not leaf.lower().endswith(".png"):
+            leaf = f"{leaf}.png"
+        target = (shots_dir / leaf).resolve()
+        if not target.is_relative_to(shots_dir):
+            raise PermissionError(f"Invalid screenshot filename '{filename}'.")
+    else:
+        if not clean_name:
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            clean_name = f"screenshots/screenshot_{stamp}.png"
+        elif "/" not in clean_name and "\\" not in clean_name:
+            clean_name = f"screenshots/{clean_name}"
+        if not clean_name.lower().endswith(".png"):
+            clean_name = f"{clean_name}.png"
+        target = resolve_safe_path(clean_name, allowed_dirs=allowed_dirs)
+        target.parent.mkdir(parents=True, exist_ok=True)
 
-    target = resolve_safe_path(clean_name, allowed_dirs=allowed_dirs)
-    target.parent.mkdir(parents=True, exist_ok=True)
     img = ImageGrab.grab()
     img.save(target, format="PNG")
-    return {"path": str(target), "width": img.width, "height": img.height}
+    return {"path": str(target), "folder": str(target.parent), "width": img.width, "height": img.height}
 
 
 def switch_window(title: str) -> dict[str, Any]:

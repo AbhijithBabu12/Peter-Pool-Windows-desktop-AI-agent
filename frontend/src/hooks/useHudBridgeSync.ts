@@ -1,5 +1,5 @@
 import { useEffect, useRef, type RefObject } from 'react';
-import type { AppAlert, ReminderNotification } from '../api';
+import type { AppAlert, ImageAnalyzeResponse, ReminderNotification } from '../api';
 import { getBridge, type UiMessage, type ViewMode } from '../types/app';
 
 export interface UseHudBridgeSyncOptions {
@@ -32,6 +32,7 @@ export interface UseHudBridgeSyncOptions {
   onWakeState: (enabled: boolean, err?: string) => void;
   onReminderTriggered: (item: ReminderNotification) => void;
   onAlertTriggered: (item: AppAlert) => void;
+  onImageAnalyzed?: (payload: ImageAnalyzeResponse) => void;
 }
 
 export function useHudBridgeSync({
@@ -64,6 +65,7 @@ export function useHudBridgeSync({
   onWakeState,
   onReminderTriggered,
   onAlertTriggered,
+  onImageAnalyzed,
 }: UseHudBridgeSyncOptions) {
   // Sync transparent HTML class + native pywebview window size when mode/result changes
   useEffect(() => {
@@ -125,6 +127,7 @@ export function useHudBridgeSync({
       __peterPoolWakeState?: (enabled: boolean, err?: string) => void;
       __peterPoolReminderTriggered?: (item: ReminderNotification) => void;
       __peterPoolAlertTriggered?: (item: AppAlert) => void;
+      __peterPoolImageAnalyzed?: (payload: ImageAnalyzeResponse) => void;
       __peterPoolAbortRun?: () => void;
     };
 
@@ -173,6 +176,9 @@ export function useHudBridgeSync({
         onAlertTriggered(item);
       }
     };
+    win.__peterPoolImageAnalyzed = (payload: ImageAnalyzeResponse) => {
+      onImageAnalyzed?.(payload);
+    };
     win.__peterPoolAbortRun = onStopRunning;
 
     return () => {
@@ -188,6 +194,7 @@ export function useHudBridgeSync({
       delete win.__peterPoolWakeState;
       delete win.__peterPoolReminderTriggered;
       delete win.__peterPoolAlertTriggered;
+      delete win.__peterPoolImageAnalyzed;
       delete win.__peterPoolAbortRun;
     };
   });

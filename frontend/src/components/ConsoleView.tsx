@@ -1,10 +1,11 @@
-import type { RefObject } from 'react';
+import { useRef, useState, type ClipboardEvent, type DragEvent, type RefObject } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Bell,
   Brain,
   Check,
   Copy,
+  ImagePlus,
   Mail,
   MessageCircle,
   MessageSquarePlus,
@@ -39,6 +40,7 @@ import {
   QUICK_COMMANDS,
   formatTimeShort,
   getBridge,
+  type PendingImageAttachment,
   type ProviderChoice,
   type UiMessage,
   type ViewMode,
@@ -112,6 +114,10 @@ export interface ConsoleViewProps {
   input: string;
   onInputChange: (v: string) => void;
   onSend: (text?: string) => void;
+  pendingImage: PendingImageAttachment | null;
+  onAttachImage: (file: File) => void;
+  onClearImage: () => void;
+  onPasteImage: (e: ClipboardEvent) => void;
   workspaceDrawerProps: Omit<WorkspaceDrawerProps, 'open' | 'onClose'>;
 }
 
@@ -182,10 +188,36 @@ export function ConsoleView({
   input,
   onInputChange,
   onSend,
+  pendingImage,
+  onAttachImage,
+  onClearImage,
+  onPasteImage,
   workspaceDrawerProps,
 }: ConsoleViewProps) {
+  const [dragOver, setDragOver] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragOver(false);
+    const file = e.dataTransfer?.files?.[0];
+    if (file && (file.type.startsWith('image/') || /\.(png|jpe?g|webp|bmp|gif|jfif)$/i.test(file.name))) {
+      onAttachImage(file);
+    }
+  };
+
   return (
-    <div className={`relative z-10 flex h-screen w-full overflow-hidden bg-[#121212] ${morphClass}`}>
+    <div
+      onDragOver={e => {
+        e.preventDefault();
+        if (!dragOver) setDragOver(true);
+      }}
+      onDragLeave={e => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOver(false);
+      }}
+      onDrop={handleDrop}
+      className={`relative z-10 flex h-screen w-full overflow-hidden bg-[#121212] ${morphClass}`}
+    >
       {/* Left Rail */}
       <aside className="hidden w-68 shrink-0 flex-col border-r border-white/[0.07] bg-[#141414] md:flex">
         <div className="flex items-center justify-between px-4 py-4">
@@ -640,6 +672,15 @@ export function ConsoleView({
                         </span>
                       </div>
                     )}
+                    {msg.role === 'user' && msg.imageUrl && (
+                      <div className="mb-2">
+                        <img
+                          src={msg.imageUrl}
+                          alt={msg.imageName || 'Uploaded image'}
+                          className="max-h-48 rounded-xl border border-white/10 object-contain"
+                        />
+                      </div>
+                    )}
                     <div className="flex items-start gap-2.5">
                       <p className="flex-1 whitespace-pre-wrap">{msg.content}</p>
                       <div className="mt-0.5 flex shrink-0 items-center gap-1">
@@ -758,9 +799,45 @@ export function ConsoleView({
               e.preventDefault();
               onSend();
             }}
-            className="mx-auto max-w-3xl rounded-2xl border border-white/[0.09] bg-[#161616] p-2.5 shadow-[0_4px_24px_-4px_rgba(0,0,0,0.5),inset_0_1px_0_0_rgba(255,255,255,0.06)]"
+            className={`mx-auto max-w-3xl rounded-2xl border bg-[#161616] p-2.5 shadow-[0_4px_24px_-4px_rgba(0,0,0,0.5),inset_0_1px_0_0_rgba(255,255,255,0.06)] ${
+              dragOver ? 'border-emerald-400/70' : 'border-white/[0.09]'
+            }`}
           >
             {voiceError && <p className="mb-2 px-2 text-xs text-amber-300">{voiceError}</p>}
+            {pendingImage && (
+              <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-[#121212] px-2.5 py-1.5 text-xs">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <img
+                    src={pendingImage.previewUrl}
+                    alt={pendingImage.name}
+                    className="h-9 w-9 shrink-0 rounded-lg object-cover ring-1 ring-white/15"
+                  />
+                  <div className="min-w-0">
+                    <p className="truncate font-medium text-neutral-100">{pendingImage.name}</p>
+                    <p className="text-[10px] text-emerald-400">Image ready for OCR & vision</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={onClearImage}
+                  title="Remove attached image"
+                  className="rounded-lg p-1 text-neutral-400 hover:bg-white/10 hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={e => {
+                const f = e.target.files?.[0];
+                if (f) onAttachImage(f);
+                e.target.value = '';
+              }}
+            />
             <div className="flex items-end gap-2">
               <button
                 type="button"
@@ -775,10 +852,20 @@ export function ConsoleView({
                 <MicToggle active={listening} size={16} color={listening ? '#fecdd3' : '#a5a5b0'} />
               </button>
 
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                title="Upload image/screenshot for OCR (or drag & drop / paste Ctrl+V)"
+                className="btn-interactive flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/[0.07] bg-[#1e1e1e] text-neutral-300 hover:text-white"
+              >
+                <ImagePlus className="h-4 w-4" />
+              </button>
+
               <textarea
                 rows={1}
                 value={input}
                 onChange={e => onInputChange(e.target.value)}
+                onPaste={onPasteImage}
                 onKeyDown={e => {
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
@@ -786,16 +873,20 @@ export function ConsoleView({
                   }
                 }}
                 placeholder={
-                  listening
-                    ? 'Listening... speak your command'
-                    : 'Message Peter Pool (Enter to send)...'
+                  dragOver
+                    ? 'Drop screenshot or image anywhere here for OCR...'
+                    : pendingImage
+                      ? 'Ask about this image or press Run for OCR...'
+                      : listening
+                        ? 'Listening... speak your command'
+                        : 'Message Peter Pool, paste image (Ctrl+V), or drag screenshot...'
                 }
                 className="max-h-36 min-h-[40px] flex-1 resize-none bg-transparent px-2 py-2 text-sm text-white placeholder-neutral-500 focus:outline-none"
               />
 
               <SpecularSendButton
                 running={running || voiceProcessing}
-                canSend={Boolean(input.trim())}
+                canSend={Boolean(input.trim() || pendingImage)}
                 onStop={onStopRunning}
               />
             </div>

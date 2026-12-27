@@ -9,7 +9,7 @@ from typing import Any
 import win32con
 import win32gui
 from openai import OpenAI
-from PIL import ImageDraw, ImageFilter, ImageGrab
+from PIL import Image, ImageDraw, ImageFilter, ImageGrab
 
 from backend.config import get_settings
 from backend.llm.model_router import PROVIDER_PRESETS
@@ -521,3 +521,111 @@ def click_screen_element(label: str, window_title: str = "") -> dict[str, Any]:
     raise ValueError(
         f"Could not find UI element '{label}' in '{uia_info['window_title'] or 'active window'}'."
     )
+
+
+_OCR_SYSTEM_PROMPT = (
+    "You are Peter Pool's OCR and image assistant. Output clean plain text ONLY — NEVER use Markdown "
+    "like **, *, #, or backticks. Extract all legible text from the image verbatim first (preserving line "
+    "breaks and reading order), then add a brief 1-sentence plain-text summary if useful."
+)
+
+_VISION_SYSTEM_PROMPT = (
+    "You are Peter Pool's visual image assistant. Output clean plain text ONLY — NEVER use Markdown "
+    "like **, *, #, or backticks. Answer the user's question accurately from the image and extract any "
+    "relevant text, code, or UI labels shown."
+)
+
+
+def _encode_uploaded_image(image_bytes: bytes) -> tuple[str, int, int]:
+    """Decode arbitrary image bytes with Pillow, resize crisply up to 1600px, and return JPEG b64."""
+    if not image_bytes:
+        raise ValueError("Uploaded image payload is empty.")
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as src:
+            orig_w, orig_h = src.size
+            if orig_w <= 0 or orig_h <= 0:
+                raise ValueError("Invalid image dimensions.")
+            img = src.convert("RGB") if src.mode != "RGB" else src.copy()
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"Unsupported or corrupted image file: {exc}") from exc
+
+    img.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=88)
+    return base64.b64encode(buf.getvalue()).decode("ascii"), orig_w, orig_h
+
+
+def analyze_image_bytes(
+    image_bytes: bytes,
+    prompt: str = "",
+    mode: str = "auto",
+) -> dict[str, Any]:
+    """Extract text (OCR) and answer questions on dropped/pasted/uploaded images via Gemini or Groq Vision."""
+    b64, orig_w, orig_h = _encode_uploaded_image(image_bytes)
+    clean_prompt = prompt.strip()
+    is_ocr = mode.strip().lower() == "ocr" or not clean_prompt or bool(
+        re.search(r"\b(?:ocr|extract\s+text|read\s+(?:this|text)|transcribe)\b", clean_prompt, re.IGNORECASE)
+    )
+    sys_msg = _OCR_SYSTEM_PROMPT if is_ocr else _VISION_SYSTEM_PROMPT
+    user_msg = (
+        clean_prompt
+        if clean_prompt
+        else "Extract all visible text accurately (OCR) and briefly summarize what this image shows."
+    )
+
+    cfg = get_settings()
+    provider_attempts: list[tuple[str, str, str, list[str]]] = []
+
+    gemini_keys = cfg.resolved_gemini_keys()
+    if gemini_keys:
+        gem_models = ["gemini-2.5-flash", "gemini-3.1-flash-lite", "gemini-3.5-flash"]
+        if cfg.smart_llm_model and "gemini" in cfg.smart_llm_model.lower():
+            gem_models.insert(0, cfg.smart_llm_model.strip())
+        for gk in gemini_keys:
+            provider_attempts.append(("gemini", PROVIDER_PRESETS["gemini"]["url"], gk, gem_models))
+
+    groq_keys = cfg.resolved_groq_keys()
+    if groq_keys:
+        groq_models = [
+            "meta-llama/llama-4-scout-17b-16e-instruct",
+            "meta-llama/llama-4-maverick-17b-128e-instruct",
+        ]
+        for k in groq_keys:
+            provider_attempts.append(("groq", PROVIDER_PRESETS["groq"]["url"], k, groq_models))
+
+    if not provider_attempts:
+        raise RuntimeError("Image OCR requires a Gemini or Groq API key configured in .env.")
+
+    for prov, base_url, api_key, models in provider_attempts:
+        client = OpenAI(base_url=base_url, api_key=api_key, timeout=25.0, max_retries=0)
+        for model_name in dict.fromkeys(models):
+            try:
+                resp = client.chat.completions.create(
+                    model=model_name,
+                    messages=[
+                        {"role": "system", "content": sys_msg},
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": user_msg},
+                                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                            ],
+                        },
+                    ],
+                    max_tokens=900,
+                    temperature=0.1,
+                )
+                raw = (resp.choices[0].message.content or "").strip()
+                if raw:
+                    return {
+                        "reply": _sanitize_plain_text(raw),
+                        "model_used": f"{prov} · {model_name}",
+                        "width": orig_w,
+                        "height": orig_h,
+                    }
+            except Exception:
+                continue
+
+    raise RuntimeError("All configured Vision/OCR providers failed to read this image.")

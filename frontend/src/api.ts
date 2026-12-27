@@ -89,6 +89,16 @@ export interface TaskItem {
   updated_at: string;
 }
 
+export interface ImageAnalyzeResponse {
+  conversation_id: number;
+  filename: string;
+  reply: string;
+  model_used: string;
+  width: number;
+  height: number;
+  prompt?: string;
+}
+
 export interface ReminderItem {
   id: number;
   title: string;
@@ -331,4 +341,35 @@ export const api = {
       voices: Array<{ id: string; label: string; style: string }>;
       default_voice: string;
     }>('/voice/voices'),
+  analyzeImage: async (
+    image: File,
+    prompt = '',
+    mode: 'auto' | 'ocr' | 'vision' = 'auto',
+    conversationId: number | null = null,
+    signal?: AbortSignal,
+  ): Promise<ImageAnalyzeResponse> => {
+    const form = new FormData();
+    form.append('image', image);
+    form.append('prompt', prompt);
+    form.append('mode', mode);
+    if (conversationId !== null) {
+      form.append('conversation_id', String(conversationId));
+    }
+    const resp = await fetch('/vision/analyze', {
+      method: 'POST',
+      body: form,
+      signal,
+    });
+    if (!resp.ok) {
+      let detail = `HTTP ${resp.status}`;
+      try {
+        const data = await resp.json();
+        detail = data.detail || detail;
+      } catch {
+        // ignore parse failure
+      }
+      throw new Error(detail);
+    }
+    return (await resp.json()) as ImageAnalyzeResponse;
+  },
 };

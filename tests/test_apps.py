@@ -775,3 +775,66 @@ def test_dynamic_island_punch_hole_compact_and_expand():
     assert island._scroll_line == 2
     island.set_state(status_text="Short reset")
     assert island._scroll_line == 0
+
+
+
+def test_vision_analyze_ocr_endpoint_and_island_drop_filter(isolated_env, monkeypatch):
+    import io
+    from PIL import Image
+    from backend.tools import screen
+    from dynamic_island_win32 import IMAGE_DROP_EXTS, NativeDynamicIsland
+
+    _, workspace, db_path = isolated_env
+    settings = Settings(
+        _env_file=None,
+        DB_PATH=str(db_path),
+        ALLOWED_DIRECTORIES=str(workspace),
+        GOOGLE_AI_STUDIO_API_KEY="fake-gem-key",
+    )
+
+    buf = io.BytesIO()
+    Image.new("RGB", (120, 80), color=(24, 24, 28)).save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    class FakeVisionCompletions:
+        def create(self, **kwargs):
+            content_parts = kwargs["messages"][1]["content"]
+            assert any(p.get("type") == "image_url" for p in content_parts)
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(content="**Extracted Text:**\nInvoice #4021\nTotal: $49.00")
+                    )
+                ]
+            )
+
+    monkeypatch.setattr(screen, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        screen,
+        "OpenAI",
+        lambda **kw: SimpleNamespace(chat=SimpleNamespace(completions=FakeVisionCompletions())),
+    )
+
+    client = TestClient(create_app(settings=settings, llm_client=FakeMobileLLM([]), enable_scheduler=False))
+    resp = client.post(
+        "/vision/analyze",
+        data={"prompt": "", "mode": "auto"},
+        files={"image": ("receipt.png", png_bytes, "image/png")},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert "**" not in body["reply"]
+    assert "Invoice #4021" in body["reply"]
+    assert body["width"] == 120 and body["height"] == 80
+    assert isinstance(body["conversation_id"], int)
+
+    # Conversation memory persisted the OCR turn so follow-ups know about it
+    hist = client.get(f"/conversations/{body['conversation_id']}/messages").json()["messages"]
+    assert any("[Image: receipt.png]" in m["content"] for m in hist)
+    assert any("Invoice #4021" in m["content"] for m in hist)
+
+    # Island/Punch-Hole file drop filter accepts image extensions cleanly
+    assert {".png", ".jpg", ".jpeg", ".webp"}.issubset(IMAGE_DROP_EXTS)
+    dropped: list[str] = []
+    island = NativeDynamicIsland(on_file_drop=lambda p: dropped.append(p))
+    assert island.on_file_drop is not None

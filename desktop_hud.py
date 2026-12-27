@@ -61,6 +61,7 @@ class SkyHudApp:
             on_overlay=lambda: self.bridge.show_mode("hud"),
             on_close=self.bridge.hide_to_tray,
             on_wake_toggle=self.bridge.toggle_wake_word,
+            on_file_drop=self.bridge.handle_dropped_image,
             wake_enabled=wake_enabled,
         )
 

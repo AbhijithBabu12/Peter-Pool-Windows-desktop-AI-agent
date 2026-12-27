@@ -11,7 +11,7 @@ _ROOT_DIR = str(Path(__file__).resolve().parent.parent)
 if _ROOT_DIR not in sys.path:
     sys.path.insert(0, _ROOT_DIR)
 
-from fastapi import FastAPI, File, HTTPException, Query, Response, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -136,6 +136,12 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        try:
+            from backend.tools.files import get_screenshots_dir
+
+            get_screenshots_dir()
+        except Exception:
+            pass
         if enable_scheduler:
             scheduler.start()
             alert_manager.start()
@@ -279,6 +285,40 @@ def create_app(
         if not mp3_bytes:
             raise HTTPException(status_code=502, detail="Neural TTS produced empty audio.")
         return Response(content=mp3_bytes, media_type="audio/mpeg")
+
+    @app.post("/vision/analyze")
+    async def vision_analyze(
+        image: UploadFile = File(...),
+        prompt: str = Form(default=""),
+        mode: str = Form(default="auto"),
+        conversation_id: int | None = Form(default=None),
+    ):
+        from backend.tools.screen import analyze_image_bytes
+
+        raw = await image.read()
+        fname = (image.filename or "image.png").strip() or "image.png"
+        clean_prompt = prompt.strip()
+        try:
+            result = analyze_image_bytes(raw, prompt=clean_prompt, mode=mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Image OCR error: {exc}") from exc
+
+        user_label = f"[Image: {fname}] {clean_prompt or 'Extract text (OCR) & summarize'}"
+        conv_id = controller.conversations.ensure_conversation(
+            conversation_id=conversation_id,
+            title_hint=clean_prompt or f"OCR: {fname}",
+        )
+        controller.conversations.add_message(conv_id, "user", user_label)
+        controller.conversations.add_message(conv_id, "assistant", result["reply"])
+        return {
+            "conversation_id": conv_id,
+            "filename": fname,
+            **result,
+        }
 
     @app.post("/chat/stream")
     def chat_stream(request: ChatRequest):

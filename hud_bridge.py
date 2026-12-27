@@ -1020,3 +1020,50 @@ class HudBridge:
             )
 
         threading.Thread(target=transcribe, daemon=True).start()
+
+    def handle_dropped_image(self, file_path: str, prompt: str = "") -> None:
+        """Analyze an image dropped onto the Dynamic Island / Punch Hole via /vision/analyze."""
+        img_path = Path(file_path)
+        if not img_path.is_file():
+            return
+        island = self._island()
+        if island is not None:
+            island.set_state(running=True, status_text=f"Reading {img_path.name}...")
+        self._eval_js(f"window.__peterPoolVoiceProcessing?.(true, {json.dumps(f'OCR: {img_path.name}')})")
+
+        def _worker() -> None:
+            try:
+                raw_bytes = img_path.read_bytes()
+                data = {"prompt": prompt, "mode": "auto"}
+                if self._island_conv_id is not None:
+                    data["conversation_id"] = str(self._island_conv_id)
+                with httpx.Client(timeout=40.0) as client:
+                    resp = client.post(
+                        f"{API_BASE}/vision/analyze",
+                        data=data,
+                        files={"image": (img_path.name, raw_bytes, "application/octet-stream")},
+                    )
+                    resp.raise_for_status()
+                    payload = resp.json()
+                cid = payload.get("conversation_id")
+                if isinstance(cid, int):
+                    self._island_conv_id = cid
+                reply = (payload.get("reply") or "Done.").strip()
+                self._eval_js(
+                    f"window.__peterPoolImageAnalyzed?.({json.dumps({**payload, 'prompt': prompt})})"
+                )
+                if island is not None:
+                    island.set_state(running=False, status_text=reply)
+                if self._voice_output_pref and reply:
+                    speaker = self._speaker()
+                    if speaker is not None:
+                        speaker.speak_async(reply, msg_id=f"ocr-{int(time.time() * 1000)}", voice=self._tts_voice)
+            except Exception as exc:
+                err_txt = f"Image OCR error: {exc}"
+                if island is not None:
+                    island.set_state(running=False, status_text=err_txt)
+                self._eval_js(f"window.__peterPoolVoiceState?.(false, {json.dumps(err_txt)})")
+            finally:
+                self._eval_js("window.__peterPoolVoiceProcessing?.(false)")
+
+        threading.Thread(target=_worker, name="island-image-ocr", daemon=True).start()
