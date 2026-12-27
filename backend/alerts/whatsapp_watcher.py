@@ -14,7 +14,7 @@ try:
 except ImportError:  # pragma: no cover - optional in stripped test env
     psutil = None  # type: ignore[assignment]
 
-from backend.tools import app_actions
+from backend.tools import uia_helpers, whatsapp_actions
 
 
 _UNREAD_RE = re.compile(
@@ -148,7 +148,7 @@ def parse_whatsapp_sidebar_row(raw_name: str) -> dict[str, Any] | None:
     unread_match = _UNREAD_RE.search(text)
     is_unread = bool(unread_match)
     cleaned_for_sender = _UNREAD_RE.sub(" ", text)
-    sender = app_actions._extract_whatsapp_title(cleaned_for_sender).strip(" ,:-•")
+    sender = whatsapp_actions.extract_whatsapp_title(cleaned_for_sender).strip(" ,:-•")
     if not sender or len(sender) < 1:
         return None
 
@@ -219,9 +219,9 @@ class WhatsAppWatcher:
         best_by_sender: dict[str, tuple[int, str, tuple[int, int]]] = {}
         muted_y_ranges: list[tuple[int, int]] = []
 
-        with app_actions._uia_session() as (uia_mod, uia):
+        with uia_helpers.uia_session() as (uia_mod, uia):
             root = uia.ElementFromHandle(hwnd)
-            cond = app_actions._uia_whatsapp_sidebar_condition(uia_mod, uia)
+            cond = whatsapp_actions.uia_whatsapp_sidebar_condition(uia_mod, uia)
             els = root.FindAll(uia_mod.TreeScope_Descendants, cond)
             row_types = {uia_mod.UIA_DataItemControlTypeId, uia_mod.UIA_ListItemControlTypeId}
             total = min(int(els.Length), 300)

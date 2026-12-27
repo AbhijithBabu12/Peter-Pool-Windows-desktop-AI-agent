@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Any, Iterator
 
 from openai import OpenAI
@@ -303,6 +304,59 @@ class ModelRouter:
         )
         local_name = self.local.model.split("/")[-1].split("\\")[-1]
         return text, f"note9 · {local_name}"
+
+    def complete_with_tools(
+        self,
+        tier: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        max_tokens: int = 420,
+        temperature: float = 0.1,
+    ) -> dict[str, Any] | None:
+        """Execute native OpenAI/Groq/Gemini function calling on cloud models, or None on failure."""
+        if tier != "smart" or self._smart_client is None or not tools:
+            return None
+
+        for client, model_name in self._candidate_clients():
+            label_provider = (
+                "gemini"
+                if "generativelanguage.googleapis.com" in str(client.base_url)
+                else ("groq" if "groq.com" in str(client.base_url) else "smart")
+            )
+            try:
+                resp = client.chat.completions.create(
+                    model=model_name,
+                    messages=messages,
+                    tools=tools,
+                    tool_choice="auto",
+                    max_tokens=max(max_tokens, 1024),
+                    temperature=temperature,
+                    stream=False,
+                )
+                msg = resp.choices[0].message
+                parsed_calls: list[dict[str, Any]] = []
+                for tc in getattr(msg, "tool_calls", None) or []:
+                    fn = getattr(tc, "function", None)
+                    name = (getattr(fn, "name", "") or "").strip()
+                    raw_args = getattr(fn, "arguments", "") or "{}"
+                    try:
+                        args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                    except Exception:
+                        args = {}
+                    if not isinstance(args, dict):
+                        args = {}
+                    if name:
+                        parsed_calls.append(
+                            {"id": getattr(tc, "id", ""), "name": name, "arguments": args}
+                        )
+                return {
+                    "content": (getattr(msg, "content", None) or "").strip(),
+                    "tool_calls": parsed_calls,
+                    "model_used": f"{label_provider} · {model_name}",
+                }
+            except Exception:
+                continue
+        return None
 
     def complete(
         self,

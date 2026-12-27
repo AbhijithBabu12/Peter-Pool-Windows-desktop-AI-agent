@@ -74,6 +74,8 @@ def _build_signature() -> str:
     parts: list[str] = []
     targets: list[Path] = [
         ROOT_DIR / "desktop_hud.py",
+        ROOT_DIR / "hud_bridge.py",
+        ROOT_DIR / "tray_win32.py",
         ROOT_DIR / "dynamic_island_win32.py",
         ROOT_DIR / "frontend" / "dist" / "index.html",
         *sorted((ROOT_DIR / "backend").rglob("*.py")),
@@ -161,8 +163,21 @@ def _wake_or_recover_existing_hud() -> bool:
     return False
 
 
+def _rotate_log(path: Path, max_bytes: int = 2 * 1024 * 1024) -> None:
+    """Keep backend log bounded by rotating to a single .1 backup above max_bytes."""
+    try:
+        if path.is_file() and path.stat().st_size > max_bytes:
+            backup = path.with_name(path.name + ".1")
+            if backup.is_file():
+                backup.unlink(missing_ok=True)
+            path.replace(backup)
+    except OSError:
+        pass
+
+
 def _start_backend() -> subprocess.Popen[bytes]:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    _rotate_log(LOG_FILE)
     log_handle = LOG_FILE.open("a", encoding="utf-8")
 
     exe = Path(sys.executable)

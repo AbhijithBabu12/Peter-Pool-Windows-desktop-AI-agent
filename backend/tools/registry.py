@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import Any, Callable, TYPE_CHECKING
 
 from backend.alerts.hub import AlertHub
 from backend.database.db import Database
 from backend.tools import (
-    app_actions,
     applications,
     browser,
     desktop,
@@ -14,11 +14,61 @@ from backend.tools import (
     keyboard,
     reminders,
     screen,
+    spotify_actions,
     system,
+    whatsapp_actions,
 )
 
 if TYPE_CHECKING:
     from backend.alerts.manager import AlertManager
+
+
+def _parse_type_expr(type_expr: str) -> dict[str, Any]:
+    expr = type_expr.strip()
+    if "|" in expr and '"' in expr:
+        enum_vals = re.findall(r'"([^"]+)"', expr)
+        if enum_vals:
+            return {"type": "string", "enum": enum_vals}
+    low = expr.lower()
+    if low == "int":
+        return {"type": "integer"}
+    if low == "bool":
+        return {"type": "boolean"}
+    if low == "float":
+        return {"type": "number"}
+    return {"type": "string"}
+
+
+def _signature_to_parameters(sig: str) -> dict[str, Any]:
+    """Convert compact ToolSpec.signature into an OpenAI-compatible JSON Schema object."""
+    inner_match = re.search(r"\((.*)\)\s*$", sig)
+    inner = inner_match.group(1).strip() if inner_match else ""
+    properties: dict[str, Any] = {}
+    required: list[str] = []
+    if not inner:
+        return {"type": "object", "properties": properties, "required": required}
+
+    for raw_part in inner.split(","):
+        part = raw_part.strip()
+        if ":" not in part:
+            continue
+        raw_name, raw_type = part.split(":", 1)
+        is_opt = raw_name.strip().endswith("?")
+        name = raw_name.strip().rstrip("?").strip()
+        if not name:
+            continue
+        properties[name] = _parse_type_expr(raw_type)
+        if not is_opt:
+            required.append(name)
+
+    return {"type": "object", "properties": properties, "required": required}
+
+
+def _whatsapp_delete_confirmation(args: dict[str, Any]) -> str:
+    scope_label = "Delete for everyone" if args.get("for_everyone", True) else "Delete for me"
+    msg_q = str(args.get("message_text") or "").strip()
+    target_desc = f" matching '{msg_q}'" if msg_q else ""
+    return f"Confirm: run '{scope_label}' on your outgoing WhatsApp message{target_desc}? Reply 'yes' or 'confirm' to proceed."
 
 
 @dataclass(frozen=True)
@@ -27,6 +77,8 @@ class ToolSpec:
     signature: str
     description: str
     handler: Callable[..., dict[str, Any]]
+    requires_confirmation: bool = False
+    confirmation_prompt: Callable[[dict[str, Any]], str] | None = None
 
 
 class ToolRegistry:
@@ -101,19 +153,19 @@ class ToolRegistry:
                 name="play_spotify",
                 signature="play_spotify(query?: str)",
                 description="Play/pause Spotify or search a song/artist in Spotify Desktop.",
-                handler=app_actions.play_spotify,
+                handler=spotify_actions.play_spotify,
             ),
             "send_whatsapp_message": ToolSpec(
                 name="send_whatsapp_message",
                 signature="send_whatsapp_message(contact: str, message: str, send?: bool)",
                 description="Find a contact in WhatsApp Desktop and send or draft a message.",
-                handler=app_actions.send_whatsapp_message,
+                handler=whatsapp_actions.send_whatsapp_message,
             ),
             "select_whatsapp_message": ToolSpec(
                 name="select_whatsapp_message",
                 signature="select_whatsapp_message(message_text?: str, contact?: str)",
                 description="Select a message bubble in WhatsApp Desktop (active chat or named contact).",
-                handler=lambda message_text="", contact="": app_actions.select_whatsapp_message(
+                handler=lambda message_text="", contact="": whatsapp_actions.select_whatsapp_message(
                     message_text=message_text, contact=contact
                 ),
             ),
@@ -121,12 +173,14 @@ class ToolRegistry:
                 name="delete_whatsapp_message",
                 signature="delete_whatsapp_message(message_text?: str, contact?: str, for_everyone?: bool, confirmed?: bool)",
                 description="Delete an outgoing sent message in WhatsApp Desktop (requires confirmed=True).",
-                handler=lambda message_text="", contact="", for_everyone=True, confirmed=False: app_actions.delete_whatsapp_message(
+                handler=lambda message_text="", contact="", for_everyone=True, confirmed=False: whatsapp_actions.delete_whatsapp_message(
                     message_text=message_text,
                     contact=contact,
                     for_everyone=for_everyone,
                     confirmed=confirmed,
                 ),
+                requires_confirmation=True,
+                confirmation_prompt=_whatsapp_delete_confirmation,
             ),
             "switch_window": ToolSpec(
                 name="switch_window",
@@ -313,12 +367,56 @@ class ToolRegistry:
     def list_names(self) -> list[str]:
         return list(self._tools.keys())
 
+    def requires_confirmation_for(self, name: str) -> bool:
+        spec = self._tools.get(name)
+        return bool(spec and spec.requires_confirmation)
+
+    def confirmation_prompt_for(self, name: str, arguments: dict[str, Any]) -> str:
+        spec = self._tools.get(name)
+        if spec and spec.confirmation_prompt is not None:
+            return spec.confirmation_prompt(arguments)
+        return f"Confirm running '{name}'? Reply 'yes' or 'confirm' to proceed."
+
     def format_for_prompt(self) -> str:
         """Ultra-compact tool menu to minimize prompt-eval latency on Qwen 1.5B."""
         return "\n".join(
             f"- {spec.signature}"
             for spec in self._tools.values()
         )
+
+    def to_openai_tools(self, include_memory_tool: bool = True) -> list[dict[str, Any]]:
+        """Build OpenAI/Groq/Gemini-compatible function-calling schemas for all registered tools."""
+        schemas: list[dict[str, Any]] = [
+            {
+                "type": "function",
+                "function": {
+                    "name": spec.name,
+                    "description": spec.description,
+                    "parameters": _signature_to_parameters(spec.signature),
+                },
+            }
+            for spec in self._tools.values()
+        ]
+        if include_memory_tool:
+            schemas.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "save_memory",
+                        "description": "Save a durable user preference, project detail, or personal fact for future sessions.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "category": {"type": "string", "enum": ["preference", "project", "fact"]},
+                                "key": {"type": "string"},
+                                "value": {"type": "string"},
+                            },
+                            "required": ["category", "key", "value"],
+                        },
+                    },
+                }
+            )
+        return schemas
 
     def execute(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         spec = self._tools.get(name)

@@ -129,7 +129,10 @@ def create_app(
         router=router,
     )
     scheduler = ReminderScheduler(db=db)
-    transcriber = VoiceTranscriber()
+    transcriber = VoiceTranscriber(
+        groq_model=cfg.stt_model,
+        allow_gemini_audio=cfg.gemini_audio_fallback,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import re
+import sqlite3
 from typing import Any
 
 from backend.database.db import Database
@@ -67,8 +69,32 @@ class LongTermMemory:
         return [dict(r) for r in rows]
 
     def search(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
-        pattern = f"%{query.strip()}%"
+        clean_q = query.strip()
+        if not clean_q:
+            return self.list_memories(limit=limit)
+
+        tokens = re.findall(r"[A-Za-z0-9_]+", clean_q)[:8]
         with self.db.session() as conn:
+            if tokens:
+                match_expr = " OR ".join(f'"{tok}"*' for tok in tokens)
+                try:
+                    fts_rows = conn.execute(
+                        """
+                        SELECT m.id, m.category, m.key, m.value, m.created_at, m.updated_at
+                        FROM memories_fts f
+                        JOIN memories m ON m.id = f.rowid
+                        WHERE memories_fts MATCH ?
+                        ORDER BY bm25(memories_fts), m.updated_at DESC
+                        LIMIT ?
+                        """,
+                        (match_expr, limit),
+                    ).fetchall()
+                    if fts_rows:
+                        return [dict(r) for r in fts_rows]
+                except sqlite3.OperationalError:
+                    pass
+
+            pattern = f"%{clean_q}%"
             rows = conn.execute(
                 """
                 SELECT id, category, key, value, created_at, updated_at

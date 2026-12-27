@@ -13,7 +13,7 @@ from PIL import ImageDraw, ImageFilter, ImageGrab
 
 from backend.config import get_settings
 from backend.llm.model_router import PROVIDER_PRESETS
-from backend.tools import app_actions, desktop, keyboard
+from backend.tools import desktop, keyboard, uia_helpers
 
 
 _SKIP_TITLES = frozenset({
@@ -157,7 +157,7 @@ def read_ui_elements(window_title: str = "", max_items: int = 90) -> dict[str, A
     seen: set[tuple[str, str]] = set()
 
     try:
-        with app_actions._uia_session() as (uia_mod, uia):
+        with uia_helpers.uia_session() as (uia_mod, uia):
             root = uia.ElementFromHandle(hwnd)
             type_map = {
                 uia_mod.UIA_ButtonControlTypeId: "button",
@@ -483,7 +483,7 @@ def click_screen_element(label: str, window_title: str = "") -> dict[str, Any]:
         if uia_info["window_title"]:
             desktop.switch_window(uia_info["window_title"])
         cx, cy = chosen["center"]
-        app_actions._win32_click(cx, cy)
+        uia_helpers.win32_click(cx, cy)
         return {
             "clicked": chosen["text"],
             "kind": chosen["kind"],
@@ -507,7 +507,7 @@ def click_screen_element(label: str, window_title: str = "") -> dict[str, Any]:
             px, py, elem_name = located
             if uia_info["window_title"]:
                 desktop.switch_window(uia_info["window_title"])
-            app_actions._win32_click(px, py)
+            uia_helpers.win32_click(px, py)
             return {
                 "clicked": elem_name,
                 "kind": "visual",

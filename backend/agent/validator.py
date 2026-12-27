@@ -25,6 +25,7 @@ class AgentPlan(BaseModel):
     reply: str = ""
     actions: list[ActionCall] = Field(default_factory=list, max_length=6)
     memory: MemoryItem | None = None
+    followup: bool = False
 
 
 def extract_json_object(raw_text: str) -> dict[str, Any]:

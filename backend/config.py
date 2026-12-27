@@ -62,8 +62,11 @@ class Settings(BaseSettings):
     gmail_primary_only: bool = Field(default=True, alias="GMAIL_PRIMARY_ONLY")
     win_toast_alerts_enabled: bool = Field(default=True, alias="WIN_TOAST_ALERTS_ENABLED")
 
-    # Hands-free wake word & neural TTS
+    # Hands-free wake word, mic quality & neural TTS
     wake_word_enabled: bool = Field(default=False, alias="WAKE_WORD_ENABLED")
+    wake_whisper_model: str = Field(default="base.en", alias="WAKE_WHISPER_MODEL")
+    stt_model: str = Field(default="whisper-large-v3", alias="STT_MODEL")
+    gemini_audio_fallback: bool = Field(default=True, alias="GEMINI_AUDIO_FALLBACK")
     tts_voice: str = Field(default="en-US-AndrewNeural", alias="TTS_VOICE")
 
     def resolved_groq_keys(self) -> list[str]:

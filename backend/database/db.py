@@ -114,10 +114,10 @@ class Database:
         self.init_schema()
 
     def connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        conn = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA busy_timeout = 5000;")
         return conn
 
     @contextmanager
@@ -134,6 +134,8 @@ class Database:
 
     def init_schema(self) -> None:
         with self.session() as conn:
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA synchronous = NORMAL;")
             conn.executescript(SCHEMA_SQL)
             cols = {
                 row["name"]
@@ -143,3 +145,41 @@ class Database:
                 conn.execute(
                     "ALTER TABLE conversations ADD COLUMN active_app TEXT NOT NULL DEFAULT ''"
                 )
+            self._init_memory_fts(conn)
+
+    def _init_memory_fts(self, conn: sqlite3.Connection) -> None:
+        """Create and sync FTS5 full-text index for durable memory retrieval."""
+        try:
+            conn.executescript(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                    category,
+                    key,
+                    value,
+                    content='memories',
+                    content_rowid='id',
+                    tokenize='porter unicode61'
+                );
+
+                CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+                    INSERT INTO memories_fts(rowid, category, key, value)
+                    VALUES (new.id, new.category, new.key, new.value);
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+                    INSERT INTO memories_fts(memories_fts, rowid, category, key, value)
+                    VALUES ('delete', old.id, old.category, old.key, old.value);
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+                    INSERT INTO memories_fts(memories_fts, rowid, category, key, value)
+                    VALUES ('delete', old.id, old.category, old.key, old.value);
+                    INSERT INTO memories_fts(rowid, category, key, value)
+                    VALUES (new.id, new.category, new.key, new.value);
+                END;
+
+                INSERT INTO memories_fts(memories_fts) VALUES('rebuild');
+                """
+            )
+        except sqlite3.OperationalError:
+            pass
