@@ -26,7 +26,7 @@ Most desktop AI assistants either force you to run heavy 7B–14B models directl
 **Peter Pool splits intelligence from execution:**
 - **Zero local GPU required:** Offload LLM inference to an Android phone over Wi-Fi/USB (Termux + `llama.cpp`), use **Groq / Google Gemini** cloud APIs, or optionally run a local model on the same PC (**Ollama / LM Studio**).
 - **Predictable Python execution:** The LLM never executes raw shell/PowerShell commands. Every request is routed through instant deterministic fast-paths (`<5ms`) or validated against **37 allowlisted desktop tools**.
-- **Built for daily Windows workflow:** Always-accessible **Dynamic Island & Circular Punch-Hole**, **Dark Floating Overlay**, **Full Console**, live token streaming, **Hands-Free `"Hey Peter"` / `"Hi Peter"` Wake Word**, **Streaming Neural TTS with 10 Voice Personas & Barge-In**, **Primary-Only Gmail & WhatsApp App Alert Hub**, multi-channel **Reminders**, screen understanding, WhatsApp & Spotify automation, Chrome profile switching, local media playback, and persistent SQLite memory.
+- **Built for daily Windows workflow:** Always-accessible **Dynamic Island & Circular Punch-Hole**, **Dark Floating Overlay**, **Full Console**, live token streaming, **Image/Screenshot Drag-and-Drop & `Ctrl+V` OCR** (including drops straight onto the Punch-Hole / Island), **Hands-Free `"Hey Peter"` / `"Hi Peter"` Wake Word**, **Streaming Neural TTS with 10 Voice Personas & Barge-In**, **Primary-Only Gmail & WhatsApp App Alert Hub**, multi-channel **Reminders**, screen understanding, WhatsApp & Spotify automation, Chrome profile switching, local media playback, auto-organized `Peter_pool_screenshots` capture, File Explorer–aware file/folder creation, and SQLite FTS5 persistent memory.
 
 ---
 
@@ -81,7 +81,7 @@ Session history sidebar, live multi-agent step stream, **Workspace** drawer (**A
 
 - **Hands-Free Wake Word (`"Hey Peter"` / `"Hi Peter"` / `"Hey Jarvis"`):**
   - Starts **OFF** by default so the microphone is never held open on launch; toggle anytime from the **Dynamic Island (`• Hey Peter`)**, **Overlay dock**, **Full Console top bar**, or **System Tray** menu.
-  - Combines `openwakeword` ONNX, **Silero VAD** neural speech gating, and adaptive room-noise-calibrated `faster-whisper` (`tiny.en`) without wake-prompt hallucinations, plus `verbose_json` confidence filtering during active transcription.
+  - Combines `openwakeword` ONNX, **Silero VAD** neural speech gating, and adaptive room-noise-calibrated `faster-whisper` (`base.en` by default, configurable via `WAKE_WHISPER_MODEL`) without wake-prompt hallucinations, plus `whisper-large-v3` / Gemini audio fallback and `verbose_json` confidence filtering during active transcription.
 - **Natural Neural TTS, 10 Voice Personas & Barge-In:**
   - Streams **Edge TTS** MP3 audio progressively into PyAV & callback `sounddevice` at your output device's native sample rate/channels (with LRU caching and offline `pyttsx3` fallback).
   - Switch between **10 Neural Voices** (`Andrew US`, `Oliver British / Jarvis-style`, `Christopher Deep`, `Guy`, `Brian`, `Aria`, `Hollie`, `William`, `Prabhat`, `Neerja`) directly in the Full Console **Top Bar**, **Active Brain** sidebar, or Overlay reply card.
@@ -95,9 +95,12 @@ Session history sidebar, live multi-agent step stream, **Workspace** drawer (**A
 - **Reliable Multi-Channel Reminders:**
   - Handles natural phrasing in any word order (`"remind me at 10:10 am about going outside"`, `"remind me in 15 minutes to stretch"`, `"tomorrow morning"`).
   - Delivers alerts simultaneously via **Dynamic Island pop-up**, **Overlay & Full Console banners**, **System Tray balloons**, gentle **system chime**, and **Windows 11 reminder toasts** — so you never miss an alert even when Windows notifications/DND are muted.
-- **Screen Understanding & UI Element Clicking:**
-  - `read_screen` masks Peter Pool's own overlay windows before capture, preserves visible window surroundings, and returns clean plain text.
-  - `click_screen_element` finds and clicks UI buttons/tabs/top-bar links via Windows UIA with Gemini Vision `[0..1000]` coordinate grounding fallback.
+- **Screen Understanding, UI Clicking & Drag-and-Drop Image OCR:**
+  - **Drag-and-Drop / Paste / Upload OCR (`POST /vision/analyze`):** Drop an image file directly onto the **Circular Punch-Hole**, **Dynamic Island**, **Overlay**, or **Full Console** (native `WM_DROPFILES` + web dropzone), paste with **`Ctrl+V`**, or click the attach icon to extract text and answer visual questions with **Gemini Vision** (and Groq/local fallback).
+  - **`read_screen` & `click_screen_element`:** Masks Peter Pool's own overlay windows before capture, preserves visible window surroundings, and finds/clicks UI buttons, tabs, or top-bar links via Windows UIA + Gemini Vision `[0..1000]` coordinate grounding.
+- **Dedicated Screenshots Folder & File Explorer–Aware Creation:**
+  - **`Peter_pool_screenshots` Auto-Setup:** Every screenshot captured via `take_screenshot` is saved inside `Peter_pool_screenshots` inside your Windows **Pictures** library (auto-created on startup for any user, including OneDrive-redirected `Pictures`). Ask `"open screenshots folder"` to jump straight to it.
+  - **Ask-Where File & Folder Creation:** Saying `"create a folder Demo Work"` or `"create a file todo.txt saying buy milk"` without a destination explicitly asks *"Where in File Explorer should I create ...?"* and executes cleanly once you reply (e.g., `"Desktop"` or `"in Downloads"`), or runs in one step when you name the location upfront — never dumping user files into the Peter Pool repo folder by default.
 
 ---
 
@@ -136,8 +139,8 @@ Peter Pool exposes **37 validated desktop tools** in [`backend/tools/registry.py
 | **Applications & Profiles (4)** | `open_application`, `open_chrome_profile`, `close_application`, `list_known_apps` |
 | **Web & Streaming Media (3)** | `open_url`, `web_search`, `play_youtube` |
 | **Spotify & WhatsApp (4)** | `play_spotify`, `send_whatsapp_message`, `select_whatsapp_message`, `delete_whatsapp_message` |
-| **Screen, UI & Capture (3)** | `read_screen`, `click_screen_element`, `take_screenshot` |
-| **Folders, Local Media & Files (8)** | `open_folder`, `play_local_media`, `create_folder`, `create_file`, `write_file`, `read_file`, `list_files`, `search_files` |
+| **Screen, UI & Capture (3)** | `read_screen`, `click_screen_element`, `take_screenshot` *(auto-saves to `<Pictures>/Peter_pool_screenshots`)* |
+| **Folders, Local Media & Files (8)** | `open_folder`, `play_local_media`, `create_folder` *(File Explorer `location` + ask-where clarify)*, `create_file` *(File Explorer `location` + ask-where clarify)*, `write_file`, `read_file`, `list_files`, `search_files` |
 | **Keyboard, Clipboard & Audio (5)** | `type_text`, `press_hotkey`, `media_control`, `get_clipboard`, `set_clipboard` |
 | **Windows & System Info (3)** | `switch_window`, `get_current_time`, `get_system_info` |
 | **Reminders (3)** | `create_reminder`, `list_reminders`, `cancel_reminder` |
@@ -150,24 +153,24 @@ Peter Pool exposes **37 validated desktop tools** in [`backend/tools/registry.py
 flowchart TD
     UI["Win32 Per-Pixel ARGB Dynamic Island + Edge WebView2 React UI"] --> API["FastAPI Backend (127.0.0.1:8000)"]
     Voice["sounddevice + Adaptive RMS VAD + Groq Whisper / faster-whisper"] --> API
-    API --> Triage["Triage Fast-Paths (<5ms deterministic routing + session memory)"]
-    Triage --> Researcher["ResearcherAgent (SQLite Memory + Workspace Files)"]
+    API --> Triage["Triage Fast-Paths (<5ms deterministic routing + session/creation clarification)"]
+    Triage --> Researcher["ResearcherAgent (SQLite FTS5 Memory + Workspace Files)"]
     Researcher --> Router["ModelRouter (Note 9 Termux / PC Local / Groq / Gemini + Key Failover)"]
-    Router --> Planner["PlannerAgent (Structured JSON ActionPlan)"]
+    Router --> Planner["PlannerAgent (Native Cloud Function Calling + Local JSON Plan)"]
     Planner --> Writer["WriterAgent (Grounded Note/Document Composition)"]
     Writer --> Executor["ToolExecutor (37 Validated Python + Windows UIA Tools)"]
-    API --> DB["SQLite (data/agent.db: Conversations, Memories, Tasks, Reminders, Alerts & Rules)"]
+    API --> DB["SQLite WAL (data/agent.db: Conversations, FTS5 Memories, Tasks, Reminders, Alerts & Rules)"]
     DB --> Scheduler["ReminderScheduler (5s) + AlertManager (WhatsApp UIA / Gmail IMAP / WinToast)"]
     Scheduler --> UI
 ```
 
 ### Tech Stack
-- **Desktop UI:** React 19, TypeScript, Vite, Tailwind CSS, Motion (`motion/react`), React Bits components (`Aurora`, `BlurText`, `SpecularButton`), Uiverse animated mic toggle, Edge **WebView2** (`pywebview` + WinForms with exact DPI `WorkingArea` bounds), and a native Win32 layered per-pixel alpha **Dynamic Island & Circular Punch-Hole** (`dynamic_island_win32.py`).
-- **Backend & Orchestration:** **FastAPI** + Uvicorn streaming Server-Sent Events (`POST /agent/stream`) for real-time token, stage, and tool-step updates across `Triage`, `Researcher`, `Planner`, `Writer`, and `Executor`.
-- **Voice Input, Wake Word & Neural TTS:** `sounddevice` 16 kHz capture, adaptive RMS **Voice Activity Detection** (calibrated for noisy laptop mics), `openwakeword` + Silero VAD + `tiny.en` offline wake-word spotter (`WakeWordListener`), **Groq `whisper-large-v3-turbo`** (`verbose_json` hallucination filtering) + local `faster-whisper` fallback, and streaming **Edge TTS** + **PyAV** + `sounddevice` `NeuralSpeaker` (`POST /voice/speak`, `GET /voice/voices`) with instant `<40 ms` barge-in.
+- **Desktop UI:** Modular React 19 + TypeScript components (`IslandView`, `OverlayView`, `ConsoleView`, `WorkspaceDrawer`, `ModelPicker`, `SpecularSendButton`, `StepBadge`) and custom hooks (`useVoiceAndTts`, `useWorkspaceSync`, `useHudBridgeSync`), built with Vite, Tailwind CSS, Motion (`motion/react`), React Bits (`SpecularButton`), Edge **WebView2** (`pywebview` + WinForms), a native Win32 layered capsule (`dynamic_island_win32.py` with `WM_DROPFILES` drag-and-drop), `hud_bridge.py`, and `tray_win32.py`.
+- **Backend & Orchestration:** **FastAPI** + Uvicorn streaming Server-Sent Events (`POST /agent/stream`) across `fast_paths.py`, `ResearcherAgent`, `PlannerAgent` (native OpenAI/Groq/Gemini `tools=[...]` function calling + local JSON fallback), `WriterAgent`, `reply_formatter.py`, and `ToolExecutor`, plus `POST /vision/analyze` for OCR/image Q&A.
+- **Voice Input, Wake Word & Neural TTS:** `sounddevice` 16 kHz capture, adaptive RMS **Voice Activity Detection**, `openwakeword` + Silero VAD + `base.en` wake-word spotter (`WakeWordListener`), **Groq `whisper-large-v3`** + Gemini audio fallback + local `faster-whisper` fallback, and streaming **Edge TTS** + **PyAV** + `sounddevice` `NeuralSpeaker` (`POST /voice/speak`, `GET /voice/voices`) with `<40 ms` barge-in.
 - **Alert Hub & Watchers:** Persistent Gmail IMAP SSL (`imaplib` UID polling + OAuth support), WhatsApp WebView2 UIA scanner + Windows `UserNotificationListener` (`WinToastWatcher`), VIP/Mute/Keyword rules, and live Dynamic Island + Tray + WebView2 banners.
-- **Windows Automation:** Direct Win32 `SendInput`, `UIAutomationCore.dll` via `comtypes` (with WebView2 COM retry resilience), `psutil`, Pillow screen grab, and **Gemini Vision** (`read_screen` / `click_screen_element`) for visual screen understanding.
-- **Persistence & Scheduling:** Zero-server **SQLite** (`data/agent.db`) for multi-turn chat sessions, durable preferences/facts, task execution logs, reminders, alerts, and rules.
+- **Windows Automation:** Direct Win32 `SendInput`, `UIAutomationCore.dll` via `comtypes` (split cleanly across `uia_helpers.py`, `spotify_actions.py`, `whatsapp_actions.py`), Windows `User Shell Folders` known-folder resolution (`files.py`), `psutil`, Pillow screen grab (`Peter_pool_screenshots`), and **Gemini Vision** (`read_screen` / `click_screen_element`) for visual screen understanding.
+- **Persistence & Scheduling:** Zero-server **SQLite** in WAL mode (`data/agent.db`) with **FTS5** full-text memory indexing (`memories_fts`), multi-turn chat sessions, task logs, reminders, alerts, and rules.
 
 ---
 
@@ -230,10 +233,13 @@ You can switch brains freely inside the UI (**Note 9 / Groq / Gemini**) or run c
      GMAIL_PRIMARY_ONLY=true
      ```
 
-3. **Hands-Free Wake Word & Neural Voice Defaults (Optional):**
-   Wake word starts `false` by default and can be toggled anytime from the UI; you can also customize defaults in `.env`:
+3. **Hands-Free Wake Word, STT & Neural Voice Defaults (Optional):**
+   Wake word starts `false` by default and can be toggled anytime from the UI; you can also customize speech & TTS defaults in `.env`:
    ```env
    WAKE_WORD_ENABLED=false
+   WAKE_WHISPER_MODEL=base.en
+   STT_MODEL=whisper-large-v3
+   GEMINI_AUDIO_FALLBACK=true
    TTS_VOICE=en-US-AndrewNeural
    ```
 
@@ -264,7 +270,7 @@ You can switch brains freely inside the UI (**Note 9 / Groq / Gemini**) or run c
 ```powershell
 python -m pytest -v
 ```
-*(49 automated tests covering agent routing, streaming, reminders, alert hub, Gmail Primary filtering, Dynamic Island / Punch-Hole rendering, wake-word detection, and Neural TTS endpoints.)*
+*(58 automated tests across `tests/test_agent.py`, `tests/test_apps.py`, `tests/test_alerts.py`, and `tests/test_voice_tts.py` covering agent routing, native cloud tool calling, File Explorer–aware creation, `Peter_pool_screenshots` setup, FTS5 memory, streaming, reminders, alert hub, Gmail Primary filtering, Dynamic Island / Punch-Hole & OCR drag-and-drop, wake-word detection, and Neural TTS endpoints.)*
 
 ---
 
